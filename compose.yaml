@@ -1,0 +1,172 @@
+x-replica: &replica
+  image: ${POSTGRES_IMAGE:-postgres:16}
+  entrypoint: ["/bin/sh", "/replica.sh"]
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:-recruitment}
+    PGPASSWORD: ${POSTGRES_PASSWORD:-recruitment}
+    PGDATA: /var/lib/postgresql/data
+  depends_on:
+    db:
+      condition: service_healthy
+  networks:
+    - db_net
+  restart: unless-stopped
+
+services:
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:16}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-recruitment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-recruitment}
+      POSTGRES_DB: ${POSTGRES_DB:-recruitment}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/primary.sh:/docker-entrypoint-initdb.d/primary.sh:ro
+    networks:
+      - db_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-recruitment} -d ${POSTGRES_DB:-recruitment}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  replica1:
+    <<: *replica
+    volumes:
+      - replica1:/var/lib/postgresql/data
+      - ./infra/replica.sh:/replica.sh:ro
+
+  replica2:
+    <<: *replica
+    volumes:
+      - replica2:/var/lib/postgresql/data
+      - ./infra/replica.sh:/replica.sh:ro
+
+  qdrant:
+    image: qdrant/qdrant:v1.15.4
+    volumes:
+      - vectors:/qdrant/storage
+    networks:
+      - ai_net
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    networks:
+      - ai_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  rag:
+    build:
+      context: ./backend
+      target: rag
+    # SECURITY: Notice NO DATABASE_URL and NO db_net attachment (AI service has zero SQL access to PostgreSQL)
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      EMBED_PROVIDER: ${EMBED_PROVIDER:-gemini}
+      VECTOR_STORE_PROVIDER: ${VECTOR_STORE_PROVIDER:-qdrant}
+      VECTOR_URL: http://qdrant:6333
+      VECTOR_COLLECTION: ${VECTOR_COLLECTION:-cv_evidence_v1}
+      REDIS_URL: redis://redis:6379/0
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      EMBED_MODEL: ${EMBED_MODEL:-gemini-embedding-001}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1:8b}
+    depends_on:
+      qdrant:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    networks:
+      - ai_net
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./backend
+      target: api
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-recruitment}:${POSTGRES_PASSWORD:-recruitment}@db:5432/${POSTGRES_DB:-recruitment}
+      REPLICA_HOSTS: replica1,replica2
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-}
+      RAG_URL: http://rag:8000
+      FILE_ROOT: /data/files
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - cv_storage:/data/files
+    depends_on:
+      db:
+        condition: service_healthy
+      rag:
+        condition: service_healthy
+    networks:
+      - web_net
+      - db_net
+      - ai_net
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+      target: worker
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-recruitment}:${POSTGRES_PASSWORD:-recruitment}@db:5432/${POSTGRES_DB:-recruitment}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-}
+      RAG_URL: http://rag:8000
+      FILE_ROOT: /data/files
+    volumes:
+      - cv_storage:/data/files
+    depends_on:
+      api:
+        condition: service_healthy
+      rag:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+    networks:
+      - db_net
+      - ai_net
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      target: runtime
+    ports:
+      - "127.0.0.1:5173:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - web_net
+    restart: unless-stopped
+
+networks:
+  web_net:
+    driver: bridge
+  db_net:
+    driver: bridge
+    internal: true
+  ai_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  replica1:
+  replica2:
+  vectors:
+  cv_storage:
