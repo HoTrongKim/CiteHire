@@ -58,6 +58,19 @@ class ProfileInput(BaseModel):
     profile_summary: str | None = Field(default=None, max_length=2000)
 
 
+class GoogleCallbackInput(BaseModel):
+    code: str = Field(..., min_length=1, max_length=2048)
+    state: str = Field(..., min_length=1, max_length=2048)
+
+
+class OrganizationCreateInput(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+
+
+class AIModelUpdateInput(BaseModel):
+    model: str = Field(..., min_length=1, max_length=255)
+
+
 # -----------------------------------------------------------------------------
 # C18 Restricted Internal Backend API DTOs (Outbox Relay & Async Worker)
 # -----------------------------------------------------------------------------

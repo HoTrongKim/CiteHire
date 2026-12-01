@@ -1,0 +1,12 @@
+.env
+.env.*
+.venv/
+.git/
+**/node_modules/
+**/__pycache__/
+.pytest_cache/
+tests/
+files/
+*.db
+*.sqlite3
+HANDOVER.md

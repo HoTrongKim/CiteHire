@@ -82,12 +82,16 @@ PLACEHOLDER_MARKERS = (
     "${internal_",
     "${gemini_",
     "${openai_",
+    "${google_",
+    "${llm_",
+    "${xkiro_",
     "redacted",
     "xxxx",
 )
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Google/Gemini API key", re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b")),
+    ("Google OAuth Client Secret", re.compile(r"\bGOCSPX-[0-9A-Za-z\-_]+\b")),
     ("OpenAI/Provider API key", re.compile(r"\bsk-(?:proj-)?[0-9A-Za-z\-_]{20,}\b")),
     ("AWS Access Key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("GitHub Personal Access Token", re.compile(r"\bgh[pousr]_[0-9A-Za-z]{30,}\b")),
@@ -95,13 +99,13 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "Hardcoded API Key Assignment",
         re.compile(
-            r"""(?:GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)\s*=\s*["']?([A-Za-z0-9\-_]{16,})["']?"""
+            r"""(?:GEMINI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|LLM_API_KEY|XKIRO_API_KEY)\s*=\s*["']?([A-Za-z0-9\-_]{16,})["']?"""
         ),
     ),
     (
         "Hardcoded Secret Assignment",
         re.compile(
-            r"""(?:JWT_SECRET|INTERNAL_API_TOKEN)\s*=\s*["']([A-Za-z0-9\-_+=/.]{16,})["']"""
+            r"""(?:JWT_SECRET|INTERNAL_API_TOKEN|GOOGLE_CLIENT_SECRET)\s*=\s*["']?([A-Za-z0-9\-_+=/.]{16,})["']?"""
         ),
     ),
     (
@@ -243,19 +247,50 @@ def check_ai_drift(repo_root: Path = REPO_ROOT) -> list[str]:
                 f".env.example LLM_PROVIDER drift: manifest={manifest.get('llm_provider')!r} "
                 f"vs .env.example={env_vals['LLM_PROVIDER']!r}"
             )
+        if env_vals.get("EMBED_PROVIDER") and manifest.get("embedding_provider"):
+            if env_vals["EMBED_PROVIDER"] != manifest["embedding_provider"]:
+                errors.append(
+                    f".env.example EMBED_PROVIDER drift: manifest={manifest['embedding_provider']!r} "
+                    f"vs .env.example={env_vals['EMBED_PROVIDER']!r}"
+                )
         if env_vals.get("VECTOR_COLLECTION") and env_vals["VECTOR_COLLECTION"] != manifest.get("vector_collection"):
             errors.append(
                 f".env.example VECTOR_COLLECTION drift: manifest={manifest.get('vector_collection')!r} "
                 f"vs .env.example={env_vals['VECTOR_COLLECTION']!r}"
             )
-        if env_vals.get("GEMINI_MODEL"):
+        if env_vals.get("GEMINI_MODEL") and manifest.get("llm_provider") == "gemini":
             expected_model = f"gemini:{env_vals['GEMINI_MODEL']}"
-            if manifest.get("llm_provider") == "gemini" and manifest.get("model_version") != expected_model:
+            if manifest.get("model_version") != expected_model:
                 errors.append(
                     f".env.example GEMINI_MODEL drift: manifest={manifest.get('model_version')!r} "
                     f"vs .env.example={expected_model!r}"
                 )
-        if env_vals.get("EMBED_MODEL") and manifest.get("embedding_model"):
+        openai_model = env_vals.get("OPENAI_MODEL") or env_vals.get("LLM_MODEL")
+        if openai_model and manifest.get("llm_provider") == "openai":
+            expected_model = f"openai:{openai_model}"
+            if manifest.get("model_version") != expected_model:
+                errors.append(
+                    f".env.example OPENAI_MODEL drift: manifest={manifest.get('model_version')!r} "
+                    f"vs .env.example={expected_model!r}"
+                )
+        if env_vals.get("VISION_LLM_MODEL") and manifest.get("vision_model"):
+            if env_vals["VISION_LLM_MODEL"] != manifest["vision_model"]:
+                errors.append(
+                    f".env.example VISION_LLM_MODEL drift: manifest={manifest['vision_model']!r} "
+                    f"vs .env.example={env_vals['VISION_LLM_MODEL']!r}"
+                )
+        if env_vals.get("LLM_AVAILABLE_MODELS") and manifest.get("available_models") is not None:
+            env_models = [m.strip() for m in env_vals["LLM_AVAILABLE_MODELS"].split(",") if m.strip()]
+            if env_models != list(manifest["available_models"]):
+                errors.append(
+                    f".env.example LLM_AVAILABLE_MODELS drift: manifest={manifest['available_models']!r} "
+                    f"vs .env.example={env_models!r}"
+                )
+        if (
+            env_vals.get("EMBED_MODEL")
+            and manifest.get("embedding_model")
+            and manifest.get("embedding_provider") == "gemini"
+        ):
             if env_vals["EMBED_MODEL"] != manifest["embedding_model"]:
                 errors.append(
                     f".env.example EMBED_MODEL drift: manifest={manifest['embedding_model']!r} "
@@ -264,9 +299,14 @@ def check_ai_drift(repo_root: Path = REPO_ROOT) -> list[str]:
     else:
         errors.append(f"Missing .env.example at {env_example}")
 
-    # 5. Verify embedding_version contains embedding_dimension
+    # 5. Verify embedding_version matches embedding_provider and embedding_dimension
+    emb_prov = str(manifest.get("embedding_provider", ""))
     emb_ver = str(manifest.get("embedding_version", ""))
     emb_dim = str(manifest.get("embedding_dimension", ""))
+    if emb_prov and not emb_ver.startswith(f"{emb_prov}:"):
+        errors.append(
+            f"Manifest internal inconsistency: embedding_version={emb_ver!r} does not start with {emb_prov!r}:"
+        )
     if emb_dim and not emb_ver.endswith(f":{emb_dim}"):
         errors.append(
             f"Manifest internal inconsistency: embedding_version={emb_ver!r} does not end with :{emb_dim}"

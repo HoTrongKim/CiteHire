@@ -48,6 +48,15 @@ class Base(DeclarativeBase):
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        Index(
+            "uq_users_google_sub",
+            "google_sub",
+            unique=True,
+            sqlite_where=text("google_sub IS NOT NULL"),
+            postgresql_where=text("google_sub IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
@@ -58,6 +67,9 @@ class User(Base):
     account_type = synonym("role")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     status: Mapped[str] = mapped_column(String(20), default="active")
+    auth_provider: Mapped[str] = mapped_column(String(20), default="local")
+    google_sub: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
     phone: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
     profile_summary: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
@@ -425,11 +437,20 @@ def migrate_legacy_data() -> None:
 
     with engine.begin() as conn:
         # identity
+        _ensure_column(conn, "users", "auth_provider", "VARCHAR(20) DEFAULT 'local'")
+        _ensure_column(conn, "users", "google_sub", "VARCHAR(128)")
+        _ensure_column(conn, "users", "avatar_url", "VARCHAR(512)")
         _ensure_column(conn, "users", "phone", "VARCHAR(40)")
         _ensure_column(conn, "users", "profile_summary", "TEXT")
         _ensure_column(conn, "users", "status", "VARCHAR(20) DEFAULT 'active'")
         _ensure_column(conn, "users", "created_at", "TIMESTAMP")
         _ensure_column(conn, "users", "updated_at", "TIMESTAMP")
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_google_sub "
+                "ON users (google_sub) WHERE google_sub IS NOT NULL"
+            )
+        )
 
         _ensure_column(conn, "organizations", "status", "VARCHAR(20) DEFAULT 'active'")
         _ensure_column(conn, "organizations", "created_at", "TIMESTAMP")
@@ -494,6 +515,8 @@ def migrate_legacy_data() -> None:
         for user in db.scalars(select(User)):
             if not user.status:
                 user.status = "active" if user.active else "disabled"
+            if not user.auth_provider:
+                user.auth_provider = "local"
         for org in db.scalars(select(Organization)):
             if not org.status:
                 org.status = "active"

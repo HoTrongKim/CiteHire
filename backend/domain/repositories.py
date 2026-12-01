@@ -57,6 +57,19 @@ class IUserRepository(ABC):
         ...
 
     @abstractmethod
+    def get_user_by_google_sub(self, google_sub: str) -> Any | None:
+        ...
+
+    @abstractmethod
+    def link_google_account(
+        self,
+        user_id: int,
+        google_sub: str,
+        avatar_url: str | None = None,
+    ) -> Any | None:
+        ...
+
+    @abstractmethod
     def create_user(
         self,
         email: str,
@@ -66,6 +79,9 @@ class IUserRepository(ABC):
         *,
         phone: str | None = None,
         profile_summary: str | None = None,
+        auth_provider: str = "local",
+        google_sub: str | None = None,
+        avatar_url: str | None = None,
     ) -> Any:
         ...
 
@@ -225,6 +241,23 @@ class ICVRepository(ABC):
         *,
         cv_id: int | None = None,
     ) -> tuple[Any, Any]:
+        ...
+
+    @abstractmethod
+    def add_cv_version(
+        self,
+        cv_id: int,
+        owner_id: int,
+        filename: str,
+        stored_path: str,
+        sha256: str,
+        mime_type: str,
+        size_bytes: int,
+    ) -> tuple[Any, Any]:
+        ...
+
+    @abstractmethod
+    def list_cv_versions(self, cv_id: int) -> list[Any]:
         ...
 
     @abstractmethod

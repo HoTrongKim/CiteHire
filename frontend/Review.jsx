@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   IconActivity,
   IconAlert,
+  IconBuilding,
   IconCheck,
   IconClock,
   IconDownload,
@@ -900,12 +901,19 @@ export function AdminConsole({ api, tab, notify }) {
   const [data, setData] = useState(null);
   const [services, setServices] = useState(null);
   const [auditFilter, setAuditFilter] = useState('all');
+  const [selectedModel, setSelectedModel] = useState('');
+  const [applyingModel, setApplyingModel] = useState(false);
+  const [newOrgName, setNewOrgName] = useState('');
+  const [creatingOrg, setCreatingOrg] = useState(false);
 
   async function load() {
     try {
       const [adminData, svcData] = await Promise.all([api('/admin'), api('/admin/services')]);
       setData(adminData);
       setServices(svcData);
+      const active = svcData?.rag?.llm_model || '';
+      const choices = Array.isArray(svcData?.rag?.available_models) ? svcData.rag.available_models : [];
+      setSelectedModel(active || choices[0] || '');
     } catch (e) {
       notify(e.message);
     }
@@ -922,6 +930,44 @@ export function AdminConsole({ api, tab, notify }) {
       if (msg) notify(msg);
     } catch (e) {
       notify(e.message);
+    }
+  }
+
+  async function handleApplyModel() {
+    const model = selectedModel.trim();
+    if (!model || applyingModel) return;
+    setApplyingModel(true);
+    try {
+      const res = await api('/admin/ai-model', {
+        method: 'PUT',
+        body: JSON.stringify({ model }),
+      });
+      await load();
+      notify(`Đã áp dụng model AI: ${res.model || model}.`);
+    } catch (e) {
+      notify(e.message || 'Không thể cập nhật model AI.');
+    } finally {
+      setApplyingModel(false);
+    }
+  }
+
+  async function handleCreateOrg(e) {
+    e.preventDefault();
+    const name = newOrgName.trim();
+    if (!name || creatingOrg) return;
+    setCreatingOrg(true);
+    try {
+      const res = await api('/admin/organizations', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      setNewOrgName('');
+      await load();
+      notify(`Đã tạo tổ chức "${res.name || name}".`);
+    } catch (e) {
+      notify(e.message || 'Không thể tạo tổ chức mới.');
+    } finally {
+      setCreatingOrg(false);
     }
   }
 
@@ -949,6 +995,10 @@ export function AdminConsole({ api, tab, notify }) {
       degradedReasons.push(`Circuit Breaker: ${openBreakers.map((b) => `${b.name}=${b.state}`).join(', ')}`);
     }
     if (queueDegraded) degradedReasons.push(`Hàng đợi (${queueStatus})`);
+
+    const activeModel = services?.rag?.llm_model || '';
+    const rawModels = Array.isArray(services?.rag?.available_models) ? services.rag.available_models : [];
+    const modelOptions = Array.from(new Set([...(activeModel ? [activeModel] : []), ...rawModels])).filter(Boolean);
 
     return (
       <>
@@ -1041,6 +1091,50 @@ export function AdminConsole({ api, tab, notify }) {
                       {services.rag?.llm_configured ? 'Đã kết nối API' : 'Chưa cấu hình key'}
                     </span>
                   </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Model đang hoạt động</span>
+                    <span className="badge badge-info mono">{services.rag?.llm_model || '—'}</span>
+                  </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Phiên bản model</span>
+                    <span className="badge mono">{services.rag?.model_version || '—'}</span>
+                  </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Vision Model (OCR)</span>
+                    <span className="badge mono">{services.rag?.vision_model || '—'}</span>
+                  </div>
+                  {modelOptions.length > 0 && (
+                    <>
+                      <div className="divider" style={{ margin: '4px 0' }} />
+                      <div className="field">
+                        <label htmlFor="admin-ai-model-select">Chuyển đổi Model AI</label>
+                        <div className="model-control-row">
+                          <select
+                            id="admin-ai-model-select"
+                            className="select"
+                            value={selectedModel}
+                            onChange={(e) => setSelectedModel(e.target.value)}
+                            disabled={applyingModel}
+                          >
+                            {modelOptions.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={applyingModel || !selectedModel}
+                            onClick={handleApplyModel}
+                          >
+                            <IconSparkles size={14} />
+                            {applyingModel ? 'Đang áp dụng…' : 'Áp dụng model'}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1226,6 +1320,33 @@ export function AdminConsole({ api, tab, notify }) {
           </div>
           {refreshBtn}
         </div>
+        <div className="li-card inline-org-bar">
+          <div className="row-actions" style={{ gap: 10 }}>
+            <IconBuilding size={18} />
+            <div>
+              <strong style={{ fontSize: 14 }}>Tạo tổ chức mới</strong>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Hiện có {(data?.organizations || []).length} tổ chức. Tổ chức mới sẽ xuất hiện ngay trong danh sách chọn của HR.
+              </div>
+            </div>
+          </div>
+          <form className="inline-org-form" onSubmit={handleCreateOrg}>
+            <input
+              aria-label="Tên tổ chức mới"
+              className="input"
+              value={newOrgName}
+              onChange={(e) => setNewOrgName(e.target.value)}
+              placeholder="Nhập tên tổ chức mới..."
+              maxLength={255}
+              required
+              disabled={creatingOrg}
+            />
+            <button type="submit" className="btn btn-primary btn-sm" disabled={creatingOrg || !newOrgName.trim()}>
+              <IconPlus size={14} />
+              {creatingOrg ? 'Đang tạo…' : 'Tạo tổ chức mới'}
+            </button>
+          </form>
+        </div>
         <div className="li-card table-wrap">
           <table className="data-table">
             <thead>
@@ -1256,7 +1377,7 @@ export function AdminConsole({ api, tab, notify }) {
                         className="select"
                         style={{ minHeight: 34, padding: '4px 8px' }}
                         aria-label={`Tổ chức của ${u.name}`}
-                        defaultValue={u.org_id || ''}
+                        value={u.org_id || ''}
                         onChange={(e) => {
                           if (e.target.value) {
                             act(`/admin/users/${u.id}/organization/${e.target.value}`, 'PUT', 'Đã cập nhật tổ chức.');

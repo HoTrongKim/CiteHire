@@ -422,3 +422,74 @@ def build_job_queue(url: str | None = None) -> IJobQueue | None:
     if target.lower() == "memory://":
         return InMemoryQueueAdapter()
     return RabbitMQQueueAdapter(target)
+
+
+def _passive_queue_depth(
+    connection: pika.BlockingConnection,
+    queue_name: str,
+) -> tuple[bool, int]:
+    """Declare a queue passively and return (broker_reachable, message_count)."""
+    channel = None
+    try:
+        channel = connection.channel()
+        frame = channel.queue_declare(queue=queue_name, passive=True)
+        count = int(getattr(frame.method, "message_count", 0) or 0)
+        return True, count
+    except pika.exceptions.ChannelClosedByBroker as exc:
+        if getattr(exc, "reply_code", None) == 404:
+            return True, 0
+        return False, 0
+    except Exception:
+        return False, 0
+    finally:
+        if channel is not None:
+            try:
+                if channel.is_open:
+                    channel.close()
+            except Exception:
+                pass
+
+
+def inspect_rabbitmq_status(
+    url: str | None = None,
+    *,
+    dlq_name: str = DEFAULT_DLQ,
+    queue_name: str = DEFAULT_QUEUE,
+    timeout: float = 1.5,
+) -> dict[str, Any]:
+    """Passively inspect RabbitMQ availability and queue/DLQ depths with bounded timeout."""
+    target = (url if url is not None else os.getenv("RABBITMQ_URL", "")).strip()
+    if not target:
+        return {"status": "unavailable", "dlq_depth": 0, "queue_depth": 0}
+
+    bounded_timeout = max(0.1, float(timeout))
+    connection: pika.BlockingConnection | None = None
+    try:
+        params = pika.URLParameters(target)
+        params.socket_timeout = bounded_timeout
+        params.stack_timeout = bounded_timeout
+        params.blocked_connection_timeout = bounded_timeout
+        params.connection_attempts = 1
+        params.retry_delay = 0
+        connection = pika.BlockingConnection(params)
+
+        ok_q, queue_depth = _passive_queue_depth(connection, queue_name)
+        if not ok_q:
+            return {"status": "unavailable", "dlq_depth": 0, "queue_depth": 0}
+        ok_dlq, dlq_depth = _passive_queue_depth(connection, dlq_name)
+        if not ok_dlq:
+            return {"status": "unavailable", "dlq_depth": 0, "queue_depth": 0}
+        return {
+            "status": "available",
+            "dlq_depth": dlq_depth,
+            "queue_depth": queue_depth,
+        }
+    except Exception:
+        return {"status": "unavailable", "dlq_depth": 0, "queue_depth": 0}
+    finally:
+        if connection is not None:
+            try:
+                if connection.is_open:
+                    connection.close()
+            except Exception:
+                pass

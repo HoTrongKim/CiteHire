@@ -95,6 +95,122 @@ class CVService:
             "status": extract_job.state,
         }
 
+    def upload_cv_version(
+        self,
+        user: Any,
+        cv_id: int,
+        *,
+        filename: str,
+        content: bytes,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        self._auth.require_role(user, "candidate", request_id=request_id)
+        cv = self._repo.get_cv(cv_id)
+        if not cv or not cv.active or cv.owner_id != user.id:
+            audit_safe(
+                self._repo,
+                user.id,
+                f"denied upload CV version {cv_id}",
+                outcome="denied",
+                resource_ref=f"cv:{cv_id}",
+                request_id=request_id,
+                fail_closed=True,
+            )
+            commit_safe(self._repo, fail_closed_audit=True)
+            raise NotFoundError("CV not found")
+
+        try:
+            stored_path, sha256, mime_type, size_bytes = self._file_storage.validate_and_store(
+                filename or "",
+                content,
+            )
+        except ValueError as exc:
+            raise UnprocessableEntityError(str(exc)) from exc
+
+        safe_name = Path(filename or "cv").name
+        try:
+            cv, cv_version = self._repo.add_cv_version(
+                cv.id,
+                user.id,
+                safe_name,
+                stored_path,
+                sha256,
+                mime_type,
+                size_bytes,
+            )
+            extract_job, _ = self._repo.enqueue_processing_job(
+                cv.id,
+                "extract",
+                cv_version_id=cv_version.id,
+                idempotency_key=f"extract:cvv:{cv_version.id}",
+            )
+            audit_safe(
+                self._repo,
+                user.id,
+                "upload CV version",
+                resource_ref=f"cv:{cv.id}",
+                request_id=request_id,
+            )
+            self._repo.commit()
+        except Exception as exc:
+            try:
+                self._repo.rollback()
+            except Exception:
+                pass
+            self._file_storage.delete(stored_path)
+            raise ValidationError("Could not save CV version") from exc
+
+        return {
+            "id": cv.id,
+            "cv_version_id": cv_version.id,
+            "version_no": cv_version.version_no,
+            "filename": safe_name,
+            "job_id": extract_job.id,
+            "sha256": sha256[:12],
+            "status": extract_job.state,
+        }
+
+    def list_cv_versions(
+        self,
+        user: Any,
+        cv_id: int,
+        *,
+        request_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        cv = self._repo.get_cv(cv_id)
+        authorized = (
+            cv is not None
+            and cv.active
+            and (user.role == "admin" or (user.role == "candidate" and cv.owner_id == user.id))
+        )
+        if not authorized:
+            audit_safe(
+                self._repo,
+                user.id,
+                f"denied list CV versions {cv_id}",
+                outcome="denied",
+                resource_ref=f"cv:{cv_id}",
+                request_id=request_id,
+                fail_closed=True,
+            )
+            commit_safe(self._repo, fail_closed_audit=True)
+            raise NotFoundError("CV not found")
+
+        versions = self._repo.list_cv_versions(cv.id)
+        return [
+            {
+                "id": v.id,
+                "cv_id": v.cv_id,
+                "version_no": v.version_no,
+                "filename": getattr(v, "filename", None) or cv.filename or Path(v.object_key).name,
+                "size_bytes": v.size_bytes,
+                "sha256": v.sha256,
+                "extraction_status": v.extraction_status,
+                "created_at": v.created_at,
+            }
+            for v in versions
+        ]
+
     def list_cvs(self, user: Any, *, request_id: str | None = None) -> list[dict[str, Any]]:
         self._auth.require_role(user, "candidate", request_id=request_id)
         rows = self._repo.list_candidate_cvs(user.id)

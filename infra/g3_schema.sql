@@ -27,6 +27,9 @@ CREATE TABLE identity.users (
     password_hash   text        NOT NULL,
     account_type    text        NOT NULL CHECK (account_type IN ('candidate', 'recruiter', 'admin')),
     full_name       text        NOT NULL,
+    auth_provider   text        NOT NULL DEFAULT 'local' CHECK (auth_provider IN ('local', 'google')),
+    google_sub      text,
+    avatar_url      text,
     phone           text,
     profile_summary text,
     status          text        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
@@ -300,6 +303,10 @@ CREATE TABLE ops.audit_events (
 -- =============================================================================
 
 -- Tenant membership and job listing
+CREATE UNIQUE INDEX uq_identity_users_google_sub
+    ON identity.users (google_sub)
+    WHERE google_sub IS NOT NULL;
+
 CREATE INDEX idx_memberships_user_status
     ON identity.memberships (user_id, status);
 

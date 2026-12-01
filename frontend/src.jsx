@@ -4,9 +4,12 @@ import {
   IconActivity,
   IconBriefcase,
   IconCheck,
+  IconChevronDown,
   IconEye,
   IconEyeOff,
   IconFileText,
+  IconGoogle,
+  IconHistory,
   IconLogOut,
   IconRefresh,
   IconSearch,
@@ -189,6 +192,199 @@ function JobFeedCard({ job, session, canManage, cvs, isApplied, onApply, onViewA
   );
 }
 
+function UserAvatar({ name, avatarUrl, className = 'avatar' }) {
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [avatarUrl]);
+
+  return (
+    <div className={className}>
+      {avatarUrl && !imgError ? (
+        <img
+          className="avatar-img"
+          src={avatarUrl}
+          alt={name || 'Ảnh đại diện'}
+          referrerPolicy="no-referrer"
+          onError={() => setImgError(true)}
+        />
+      ) : (
+        initialsOf(name)
+      )}
+    </div>
+  );
+}
+
+function CvCard({ cv, jobDetails, api, refresh, notify }) {
+  const versionInputRef = useRef(null);
+  const [uploadingVersion, setUploadingVersion] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [versions, setVersions] = useState(null);
+
+  async function loadVersions() {
+    setLoadingVersions(true);
+    try {
+      const list = await api(`/cvs/${cv.id}/versions`);
+      setVersions(Array.isArray(list) ? list : []);
+    } catch (err) {
+      notify(err.message || 'Không thể tải lịch sử phiên bản CV.');
+    } finally {
+      setLoadingVersions(false);
+    }
+  }
+
+  function handleToggleHistory() {
+    const next = !historyOpen;
+    setHistoryOpen(next);
+    if (next) {
+      loadVersions();
+    }
+  }
+
+  async function handleNewVersionUpload(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || uploadingVersion) return;
+
+    const fd = new FormData();
+    fd.append('file', file);
+    setUploadingVersion(true);
+    try {
+      const res = await api(`/cvs/${cv.id}/versions`, { method: 'POST', body: fd });
+      await refresh();
+      if (historyOpen) {
+        await loadVersions();
+      }
+      notify(`Đã cập nhật phiên bản v${res.version_no || ''} cho ${cv.filename}.`);
+    } catch (err) {
+      notify(err.message || 'Cập nhật phiên bản mới thất bại.');
+    } finally {
+      setUploadingVersion(false);
+    }
+  }
+
+  return (
+    <div className="li-card li-card-pad">
+      <div className="row-actions" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+        <div className="row-actions" style={{ alignItems: 'flex-start' }}>
+          <div className="org-logo">
+            <IconFileText size={20} />
+          </div>
+          <div>
+            <div className="row-actions" style={{ gap: 6 }}>
+              <strong>{cv.filename}</strong>
+              <span
+                className="badge badge-info mono"
+                title={cv.cv_version_id ? `CV Version ID: ${cv.cv_version_id}` : `Phiên bản ${cv.version_no || 1}`}
+              >
+                v{cv.version_no || 1}
+              </span>
+            </div>
+            <div className="cv-meta-row">
+              {cv.extraction_status && (
+                <span className="cv-meta-pair">
+                  <span className="muted">Trích xuất:</span>
+                  <StatusBadge value={cv.extraction_status} />
+                </span>
+              )}
+              <span className="cv-meta-pair">
+                <span className="muted">Chỉ mục:</span>
+                <StatusBadge value={cv.index_status || 'queued'} />
+              </span>
+              {cv.size_bytes != null && <span className="muted">{(cv.size_bytes / 1024).toFixed(1)} KB</span>}
+              {cv.job_id && (
+                <span className="muted mono">
+                  Job #{cv.job_id}
+                  {jobDetails[cv.job_id]?.attempts != null ? ` · thử ${jobDetails[cv.job_id].attempts} lần` : ''}
+                </span>
+              )}
+              {cv.job_id && jobDetails[cv.job_id]?.last_error_code && (
+                <span className="badge badge-err mono">{jobDetails[cv.job_id].last_error_code}</span>
+              )}
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="btn btn-danger btn-sm"
+          onClick={async () => {
+            try {
+              await api(`/cvs/${cv.id}`, { method: 'DELETE' });
+              await refresh();
+              notify('Đã thu hồi quyền xem và xóa CV khỏi hệ thống.');
+            } catch (err) {
+              notify(err.message);
+            }
+          }}
+        >
+          <IconTrash size={14} /> Xóa & Thu hồi
+        </button>
+      </div>
+
+      <div className="cv-card-footer">
+        <input
+          ref={versionInputRef}
+          type="file"
+          accept=".pdf,.docx"
+          style={{ display: 'none' }}
+          onChange={handleNewVersionUpload}
+        />
+        <button
+          type="button"
+          className="btn btn-outline btn-sm"
+          disabled={uploadingVersion}
+          onClick={() => versionInputRef.current?.click()}
+        >
+          <IconUpload size={14} />
+          {uploadingVersion ? 'Đang tải phiên bản…' : 'Cập nhật phiên bản mới'}
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          aria-expanded={historyOpen}
+          onClick={handleToggleHistory}
+        >
+          <IconHistory size={14} />
+          <span>Lịch sử phiên bản</span>
+          <IconChevronDown size={14} className={`chevron-icon ${historyOpen ? 'open' : ''}`} />
+        </button>
+      </div>
+
+      {historyOpen && (
+        <div className="cv-version-history">
+          {loadingVersions && !versions ? (
+            <span className="muted">Đang tải lịch sử phiên bản…</span>
+          ) : versions && versions.length ? (
+            versions.map((v) => (
+              <div className="cv-version-row" key={v.id || v.version_no}>
+                <div className="row-actions" style={{ gap: 8 }}>
+                  <span className="badge badge-info mono">v{v.version_no}</span>
+                  <strong>{v.filename}</strong>
+                  <StatusBadge value={v.extraction_status} />
+                </div>
+                <div className="cv-version-meta">
+                  {v.size_bytes != null && <span>{(v.size_bytes / 1024).toFixed(1)} KB</span>}
+                  {v.sha256 && (
+                    <span className="mono" title={v.sha256}>
+                      sha256:{v.sha256.slice(0, 12)}
+                    </span>
+                  )}
+                  {v.created_at && <span>{new Date(v.created_at).toLocaleString('vi-VN')}</span>}
+                </div>
+              </div>
+            ))
+          ) : (
+            <span className="muted">Chưa có dữ liệu lịch sử phiên bản.</span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function App() {
   const [session, setSession] = useState(() => JSON.parse(sessionStorage.getItem('session') || 'null'));
   const [jobs, setJobs] = useState([]);
@@ -212,7 +408,12 @@ function App() {
   const [uploadingBatch, setUploadingBatch] = useState(false);
   const [uploadBatch, setUploadBatch] = useState(null);
   const [jobDetails, setJobDetails] = useState({});
+  const [googleConfig, setGoogleConfig] = useState({ enabled: false, client_id: null });
+  const [authRole, setAuthRole] = useState('candidate');
+  const [googleRedirecting, setGoogleRedirecting] = useState(false);
+  const [oauthCallbackLoading, setOauthCallbackLoading] = useState(() => window.location.pathname === '/login/callback');
   const cvInputRef = useRef(null);
+  const oauthHandledRef = useRef(false);
 
   function notify(msg) {
     setToast(msg);
@@ -339,6 +540,88 @@ function App() {
     window.addEventListener('hashchange', syncHash);
     return () => window.removeEventListener('hashchange', syncHash);
   }, []);
+
+  useEffect(() => {
+    if (session) return;
+    let cancelled = false;
+    api('/auth/google/config')
+      .then((cfg) => {
+        if (!cancelled && cfg) setGoogleConfig(cfg);
+      })
+      .catch(() => {
+        if (!cancelled) setGoogleConfig({ enabled: false, client_id: null });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session]);
+
+  useEffect(() => {
+    if (window.location.pathname !== '/login/callback') return;
+    if (oauthHandledRef.current) return;
+    oauthHandledRef.current = true;
+
+    const params = new URLSearchParams(window.location.search);
+    const error = params.get('error');
+    const code = params.get('code');
+    const state = params.get('state');
+
+    if (error) {
+      window.history.replaceState(null, '', '/#/login');
+      setOauthCallbackLoading(false);
+      setRegistering(false);
+      setPublicPage('auth');
+      notify(`Đăng nhập Google không thành công: ${error}`);
+      return;
+    }
+
+    if (!code || !state) {
+      window.history.replaceState(null, '', '/#/login');
+      setOauthCallbackLoading(false);
+      setRegistering(false);
+      setPublicPage('auth');
+      notify('Thiếu thông tin xác thực Google (code hoặc state).');
+      return;
+    }
+
+    setOauthCallbackLoading(true);
+    api('/auth/google/callback', {
+      method: 'POST',
+      body: JSON.stringify({ code, state }),
+    })
+      .then((result) => {
+        sessionStorage.setItem('session', JSON.stringify(result));
+        window.history.replaceState(null, '', '/');
+        setSession(result);
+        setPublicPage('home');
+        setOauthCallbackLoading(false);
+        notify(`Chào mừng ${result.name}.`);
+      })
+      .catch((err) => {
+        window.history.replaceState(null, '', '/#/login');
+        setOauthCallbackLoading(false);
+        setRegistering(false);
+        setPublicPage('auth');
+        notify(err.message || 'Đăng nhập Google thất bại.');
+      });
+  }, []);
+
+  async function handleGoogleAuth() {
+    if (googleRedirecting) return;
+    setGoogleRedirecting(true);
+    try {
+      const role = registering ? authRole : 'candidate';
+      const res = await api(`/auth/google/url?role=${encodeURIComponent(role)}`);
+      if (res?.auth_url) {
+        window.location.assign(res.auth_url);
+      } else {
+        throw new Error('Không nhận được đường dẫn xác thực Google.');
+      }
+    } catch (err) {
+      setGoogleRedirecting(false);
+      notify(err.message || 'Không thể kết nối Google OAuth.');
+    }
+  }
 
   function openAuth(mode = 'login') {
     const isReg = mode === 'register';
@@ -534,6 +817,9 @@ function App() {
         ? 'Quản trị hệ thống'
         : 'Ứng viên tìm việc';
 
+  const displayName = profile?.name || session?.name || '';
+  const avatarUrl = profile?.avatar_url || session?.avatar_url || null;
+
   return (
     <>
       {/* LinkedIn-Style Top Navigation */}
@@ -553,7 +839,7 @@ function App() {
               <span>TalentBridge</span>
             </a>
 
-            {(!session || session.role !== 'admin') && publicPage !== 'auth' && (
+            {(!session || session.role !== 'admin') && publicPage !== 'auth' && !oauthCallbackLoading && (
               <div className="li-search">
                 <IconSearch size={16} />
                 <input
@@ -602,7 +888,11 @@ function App() {
                     {applications.length > 0 && <span className="li-tab-badge">{applications.length}</span>}
                   </button>
                   <button type="button" className={`li-nav-tab ${tab === 'profile' ? 'active' : ''}`} onClick={() => setTab('profile')}>
-                    <IconUser size={19} />
+                    {avatarUrl ? (
+                      <UserAvatar name={displayName} avatarUrl={avatarUrl} className="avatar-nav" />
+                    ) : (
+                      <IconUser size={19} />
+                    )}
                     <span>Tôi</span>
                   </button>
                 </>
@@ -620,7 +910,11 @@ function App() {
                     {applications.length > 0 && <span className="li-tab-badge">{applications.length}</span>}
                   </button>
                   <button type="button" className={`li-nav-tab ${tab === 'profile' ? 'active' : ''}`} onClick={() => setTab('profile')}>
-                    <IconUser size={19} />
+                    {avatarUrl ? (
+                      <UserAvatar name={displayName} avatarUrl={avatarUrl} className="avatar-nav" />
+                    ) : (
+                      <IconUser size={19} />
+                    )}
                     <span>Tôi</span>
                   </button>
                 </>
@@ -644,6 +938,11 @@ function App() {
                     <IconShield size={19} />
                     <span>Kiểm toán</span>
                   </button>
+                  {avatarUrl && (
+                    <div className="li-nav-avatar-pill" title={displayName}>
+                      <UserAvatar name={displayName} avatarUrl={avatarUrl} className="avatar-nav" />
+                    </div>
+                  )}
                 </>
               )}
 
@@ -657,8 +956,18 @@ function App() {
         </div>
       </header>
 
-      {/* ============== DEDICATED LOGIN / REGISTER PAGE ============== */}
-      {!session && publicPage === 'auth' ? (
+      {/* ============== GOOGLE OAUTH CALLBACK LOADING ============== */}
+      {!session && oauthCallbackLoading ? (
+        <main className="auth-page">
+          <section className="auth-card oauth-loading-card" aria-label="Đang xác thực Google">
+            <div className="spinner" aria-hidden="true" />
+            <h1 style={{ fontSize: 21, marginBottom: 8 }}>Đang đăng nhập với Google…</h1>
+            <p className="auth-card-sub" style={{ marginBottom: 0 }}>
+              Hệ thống đang xác thực tài khoản và thiết lập phiên làm việc an toàn.
+            </p>
+          </section>
+        </main>
+      ) : !session && publicPage === 'auth' ? (
         <main className="auth-page">
           <section className="auth-card" aria-label="Đăng nhập hoặc đăng ký tài khoản">
             <h1>{registering ? 'Tham gia TalentBridge' : 'Đăng nhập'}</h1>
@@ -736,7 +1045,13 @@ function App() {
               {registering && (
                 <div className="field">
                   <label htmlFor="auth-role">Bạn là</label>
-                  <select id="auth-role" className="select" name="role">
+                  <select
+                    id="auth-role"
+                    className="select"
+                    name="role"
+                    value={authRole}
+                    onChange={(e) => setAuthRole(e.target.value)}
+                  >
                     <option value="candidate">Ứng viên (tải CV & ứng tuyển)</option>
                     <option value="recruiter">Nhà tuyển dụng / HR (đăng tin & chấm CV bằng AI)</option>
                   </select>
@@ -747,6 +1062,23 @@ function App() {
                 {registering ? 'Đồng ý & Tạo tài khoản' : 'Đăng nhập'}
               </button>
             </form>
+
+            {googleConfig?.enabled && (
+              <>
+                <div className="auth-divider">
+                  <span>hoặc</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-google"
+                  disabled={googleRedirecting}
+                  onClick={handleGoogleAuth}
+                >
+                  <IconGoogle size={18} />
+                  <span>{googleRedirecting ? 'Đang chuyển hướng đến Google…' : 'Tiếp tục với Google'}</span>
+                </button>
+              </>
+            )}
           </section>
         </main>
       ) : session?.role === 'admin' ? (
@@ -803,10 +1135,14 @@ function App() {
             <div className="li-card">
               <div className="profile-banner" />
               <div className="profile-body">
-                <div className="avatar">{session ? initialsOf(session.name) : 'TB'}</div>
+                {session ? (
+                  <UserAvatar name={displayName} avatarUrl={avatarUrl} className="avatar" />
+                ) : (
+                  <div className="avatar">TB</div>
+                )}
                 {session ? (
                   <>
-                    <h2 className="profile-name">{session.name}</h2>
+                    <h2 className="profile-name">{displayName}</h2>
                     <p className="profile-sub">{roleLabel}</p>
                     {profile?.profile_summary && <p className="profile-sub" style={{ marginTop: 6 }}>{profile.profile_summary}</p>}
                   </>
@@ -890,7 +1226,7 @@ function App() {
                 {session?.role === 'candidate' && (
                   <div className="li-card li-card-pad">
                     <div className="composer-row">
-                      <div className="avatar-sm">{initialsOf(session.name)}</div>
+                      <UserAvatar name={displayName} avatarUrl={avatarUrl} className="avatar-sm" />
                       <button type="button" className="composer-trigger" onClick={() => setTab('cvs')}>
                         {cvs.length
                           ? 'Tải thêm phiên bản CV mới (PDF hoặc DOCX)...'
@@ -914,7 +1250,7 @@ function App() {
                 {session?.role === 'recruiter' && (
                   <div className="li-card li-card-pad">
                     <div className="composer-row">
-                      <div className="avatar-sm">{initialsOf(session.name)}</div>
+                      <UserAvatar name={displayName} avatarUrl={avatarUrl} className="avatar-sm" />
                       <button
                         type="button"
                         className="composer-trigger"
@@ -1118,63 +1454,14 @@ function App() {
 
                 {cvs.length ? (
                   cvs.map((cv) => (
-                    <div className="li-card li-card-pad" key={cv.id}>
-                      <div className="row-actions" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                        <div className="row-actions" style={{ alignItems: 'flex-start' }}>
-                          <div className="org-logo">
-                            <IconFileText size={20} />
-                          </div>
-                          <div>
-                            <div className="row-actions" style={{ gap: 6 }}>
-                              <strong>{cv.filename}</strong>
-                              <span
-                                className="badge badge-info mono"
-                                title={cv.cv_version_id ? `CV Version ID: ${cv.cv_version_id}` : `Phiên bản ${cv.version_no || 1}`}
-                              >
-                                v{cv.version_no || 1}
-                              </span>
-                            </div>
-                            <div className="cv-meta-row">
-                              {cv.extraction_status && (
-                                <span className="cv-meta-pair">
-                                  <span className="muted">Trích xuất:</span>
-                                  <StatusBadge value={cv.extraction_status} />
-                                </span>
-                              )}
-                              <span className="cv-meta-pair">
-                                <span className="muted">Chỉ mục:</span>
-                                <StatusBadge value={cv.index_status || 'queued'} />
-                              </span>
-                              {cv.size_bytes != null && <span className="muted">{(cv.size_bytes / 1024).toFixed(1)} KB</span>}
-                              {cv.job_id && (
-                                <span className="muted mono">
-                                  Job #{cv.job_id}
-                                  {jobDetails[cv.job_id]?.attempts != null ? ` · thử ${jobDetails[cv.job_id].attempts} lần` : ''}
-                                </span>
-                              )}
-                              {cv.job_id && jobDetails[cv.job_id]?.last_error_code && (
-                                <span className="badge badge-err mono">{jobDetails[cv.job_id].last_error_code}</span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          onClick={async () => {
-                            try {
-                              await api(`/cvs/${cv.id}`, { method: 'DELETE' });
-                              await refresh();
-                              notify('Đã thu hồi quyền xem và xóa CV khỏi hệ thống.');
-                            } catch (err) {
-                              notify(err.message);
-                            }
-                          }}
-                        >
-                          <IconTrash size={14} /> Xóa & Thu hồi
-                        </button>
-                      </div>
-                    </div>
+                    <CvCard
+                      key={cv.id}
+                      cv={cv}
+                      jobDetails={jobDetails}
+                      api={api}
+                      refresh={refresh}
+                      notify={notify}
+                    />
                   ))
                 ) : (
                   <div className="empty-state">Bạn chưa có CV nào. Hãy tải tệp PDF hoặc DOCX ở trên để bắt đầu ứng tuyển.</div>
@@ -1248,7 +1535,11 @@ function App() {
                     const payload = Object.fromEntries(f);
                     if (!payload.phone) delete payload.phone;
                     const updated = await api('/me', { method: 'PUT', body: JSON.stringify(payload) });
-                    const next = { ...session, name: updated.name };
+                    const next = {
+                      ...session,
+                      name: updated.name,
+                      avatar_url: updated.avatar_url ?? session.avatar_url,
+                    };
                     sessionStorage.setItem('session', JSON.stringify(next));
                     setSession(next);
                     notify('Đã lưu hồ sơ cá nhân.');

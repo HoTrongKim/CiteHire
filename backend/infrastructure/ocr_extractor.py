@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import base64
 import os
 from pathlib import Path
 from typing import Callable, Sequence
@@ -20,8 +21,10 @@ from infrastructure.extractors import (
     DocxDocumentExtractor,
     PDFDocumentExtractor,
 )
+from infrastructure.resilience import DependencyUnavailableError, llm_breaker, resilient_json_request
 
 OCR_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".tiff", ".tif"})
+OCR_VISION_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
 OCR_SUPPORTED_SUFFIXES = OCR_IMAGE_SUFFIXES | {".pdf"}
 
 OCRCallable = Callable[[Path], Sequence[ExtractedPart] | Sequence[str] | str]
@@ -60,14 +63,88 @@ class OCRDocumentExtractor(IDocumentExtractor):
     def supports(self, suffix: str) -> bool:
         return suffix.lower() in OCR_SUPPORTED_SUFFIXES
 
+    def _run_vision_ocr(self, path: Path) -> list[ExtractedPart]:
+        suffix = path.suffix.lower()
+        if suffix not in OCR_VISION_IMAGE_SUFFIXES:
+            raise RuntimeError("OCR engine unavailable")
+
+        api_key = (
+            os.getenv("OPENAI_API_KEY", "").strip()
+            or os.getenv("LLM_API_KEY", "").strip()
+            or os.getenv("XKIRO_API_KEY", "").strip()
+        )
+        if not api_key:
+            raise RuntimeError("OCR engine unavailable")
+
+        base_url = (
+            os.getenv("OPENAI_BASE_URL", "").strip()
+            or os.getenv("LLM_BASE_URL", "").strip()
+            or "https://api.openai.com/v1"
+        ).rstrip("/")
+        vision_model = os.getenv("VISION_LLM_MODEL", "").strip() or (
+            "cohere/command-a-vision" if "xkiro" in base_url.lower() else "gpt-4o-mini"
+        )
+        mime = "image/png" if suffix == ".png" else "image/jpeg"
+        b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+        try:
+            timeout = max(0.5, float(os.getenv("LLM_TIMEOUT_SECONDS", "12.0")))
+        except ValueError:
+            timeout = 12.0
+
+        payload = {
+            "model": vision_model,
+            "temperature": 0,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Extract all readable text verbatim from this CV image. "
+                                "Return plain text only."
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{b64}"},
+                        },
+                    ],
+                }
+            ],
+        }
+        try:
+            raw = resilient_json_request(
+                "POST",
+                f"{base_url}/chat/completions",
+                breaker=llm_breaker,
+                timeout=timeout,
+                headers={"Authorization": f"Bearer {api_key}", "User-Agent": "TalentBridge/1.0"},
+                json=payload,
+            )
+            content = raw["choices"][0]["message"]["content"]
+            if isinstance(content, list):
+                text = "\n".join(
+                    str(part.get("text", ""))
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+            else:
+                text = str(content or "")
+        except (DependencyUnavailableError, KeyError, IndexError, TypeError, ValueError) as exc:
+            raise RuntimeError("OCR engine unavailable") from exc
+        return [ExtractedPart(position=1, unit="page", text=text)]
+
     def _run_native_ocr(self, path: Path) -> list[ExtractedPart]:
+        suffix = path.suffix.lower()
         try:
             import pytesseract  # type: ignore[import-not-found]
             from PIL import Image  # type: ignore[import-not-found]
         except Exception as exc:
+            if suffix in OCR_VISION_IMAGE_SUFFIXES:
+                return self._run_vision_ocr(path)
             raise RuntimeError("OCR engine unavailable") from exc
 
-        suffix = path.suffix.lower()
         try:
             if suffix == ".pdf":
                 try:
@@ -97,6 +174,8 @@ class OCRDocumentExtractor(IDocumentExtractor):
                 "PDFPageCountError",
                 "FileNotFoundError",
             } or isinstance(exc, (FileNotFoundError, OSError)):
+                if suffix in OCR_VISION_IMAGE_SUFFIXES and exc.__class__.__name__ == "TesseractNotFoundError":
+                    return self._run_vision_ocr(path)
                 raise RuntimeError("OCR engine unavailable") from exc
             raise
 

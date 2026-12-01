@@ -96,6 +96,31 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
     def get_user_by_email(self, email: str) -> User | None:
         return self.db.scalar(select(User).where(User.email == email.strip().lower()))
 
+    def get_user_by_google_sub(self, google_sub: str) -> User | None:
+        clean_sub = (google_sub or "").strip()
+        if not clean_sub:
+            return None
+        return self.db.scalar(select(User).where(User.google_sub == clean_sub))
+
+    def link_google_account(
+        self,
+        user_id: int,
+        google_sub: str,
+        avatar_url: str | None = None,
+    ) -> User | None:
+        user = self.db.get(User, user_id)
+        if user is None:
+            return None
+        clean_sub = (google_sub or "").strip()
+        if not clean_sub:
+            raise ValueError("google_sub must not be empty")
+        user.google_sub = clean_sub
+        if avatar_url is not None and avatar_url.strip():
+            user.avatar_url = avatar_url.strip()
+        user.updated_at = _utcnow()
+        self.db.flush()
+        return user
+
     def create_user(
         self,
         email: str,
@@ -105,7 +130,12 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
         *,
         phone: str | None = None,
         profile_summary: str | None = None,
+        auth_provider: str = "local",
+        google_sub: str | None = None,
+        avatar_url: str | None = None,
     ) -> User:
+        clean_sub = google_sub.strip() if isinstance(google_sub, str) and google_sub.strip() else None
+        clean_avatar = avatar_url.strip() if isinstance(avatar_url, str) and avatar_url.strip() else None
         user = User(
             email=email.strip().lower(),
             name=name.strip(),
@@ -113,6 +143,9 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             role=role,
             active=True,
             status="active",
+            auth_provider=(auth_provider or "local").strip() or "local",
+            google_sub=clean_sub,
+            avatar_url=clean_avatar,
             phone=phone,
             profile_summary=profile_summary,
         )
@@ -463,6 +496,39 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
         self.db.add(cv_version)
         self.db.flush()
         return cv, cv_version
+
+    def add_cv_version(
+        self,
+        cv_id: int,
+        owner_id: int,
+        filename: str,
+        stored_path: str,
+        sha256: str,
+        mime_type: str,
+        size_bytes: int,
+    ) -> tuple[CV, CVVersion]:
+        """Append a new CVVersion (max + 1) and update CV head metadata without mutating existing applications."""
+        cv = self.db.get(CV, cv_id)
+        if cv is None or not cv.active or cv.owner_id != owner_id:
+            raise ValueError("Parent CV not found for candidate")
+        return self.create_cv_with_version(
+            owner_id,
+            filename,
+            stored_path,
+            sha256,
+            mime_type,
+            size_bytes,
+            cv_id=cv_id,
+        )
+
+    def list_cv_versions(self, cv_id: int) -> list[CVVersion]:
+        return list(
+            self.db.scalars(
+                select(CVVersion)
+                .where(CVVersion.cv_id == cv_id)
+                .order_by(CVVersion.version_no.desc(), CVVersion.id.desc())
+            )
+        )
 
     def update_cv_extraction_status(self, cv_version_id: int, extraction_status: str) -> CVVersion | None:
         ver = self.db.get(CVVersion, cv_version_id)
