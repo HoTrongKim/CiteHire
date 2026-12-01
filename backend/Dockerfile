@@ -33,6 +33,20 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=10 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
 CMD ["uvicorn", "rag:app", "--host", "0.0.0.0", "--port", "8000"]
 
-# Target 3: Async CV Ingestion & Purge Worker
+# Target 3: Async CV Ingestion & Purge Worker (C18: zero DB credentials, A-02 liveness healthcheck)
 FROM base AS worker
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+    CMD python -c "import os, time; p=os.getenv('WORKER_HEALTH_FILE', '/tmp/worker.alive'); assert os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 45"
 CMD ["python", "worker.py"]
+
+# Target 4: Transactional Outbox Relay (R07, C07, C08, C18: zero DB credentials)
+FROM base AS relay
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+    CMD python -c "import os, time; p=os.getenv('RELAY_HEALTH_FILE', '/tmp/relay.alive'); assert os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 45"
+CMD ["python", "outbox_relay.py"]
+
+# Default multi-role runtime target for PaaS builds (e.g. Railway) that override CMD via startCommand
+FROM base AS runtime
+EXPOSE 8000
+HEALTHCHECK NONE
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

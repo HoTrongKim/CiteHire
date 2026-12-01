@@ -1,4 +1,7 @@
-"""Domain Ports (ABC interfaces) enforcing Dependency Inversion (ADD Iterations 1–3, M-01, M-02, M-03)."""
+"""Domain Ports (ABC interfaces) enforcing Dependency Inversion (ADD Iterations 1–3, M-01, M-02, M-03).
+
+INVARIANT (C-02): Pure Python stdlib only — zero third-party or infrastructure SDK imports.
+"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -22,7 +25,7 @@ class ILLMProvider(ABC):
         ...
 
     @abstractmethod
-    def generate_json(self, system_instruction: str, user_payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+    def generate_json(self, system_instruction: str, user_payload: dict[str, Any], timeout: float = 12.0) -> dict[str, Any]:
         ...
 
     @abstractmethod
@@ -35,7 +38,7 @@ class ILLMProvider(ABC):
 
 
 class IEmbeddingProvider(ABC):
-    """Port for dense vector embedding generation (aligned with vector index dimension)."""
+    """Port for dense vector embedding generation (aligned with vector index dimension, C10)."""
 
     @property
     @abstractmethod
@@ -50,6 +53,10 @@ class IEmbeddingProvider(ABC):
     @abstractmethod
     def embed(self, text: str, timeout: float = 4.0) -> list[float]:
         ...
+
+    def embed_batch(self, texts: list[str], timeout: float = 8.0) -> list[list[float]]:
+        """Embed a batch of texts in order (C10, P-02). Adapters override with native batch APIs."""
+        return [self.embed(text, timeout=timeout) for text in texts]
 
     @abstractmethod
     def is_configured(self) -> bool:
@@ -75,12 +82,18 @@ class IVectorStore(ABC):
         cv_id: int,
         limit: int = 6,
         tenant_id: int | None = None,
+        application_id: int | None = None,
         access_epoch: int | None = None,
+        timeout: float | None = None,
     ) -> list[EvidenceChunk]:
         ...
 
     @abstractmethod
     def delete_by_cv(self, cv_id: int) -> None:
+        ...
+
+    @abstractmethod
+    def delete_by_scope(self, application_id: int, tenant_id: int | None = None) -> None:
         ...
 
     @abstractmethod
@@ -101,7 +114,7 @@ class IDocumentExtractor(ABC):
 
 
 class ICacheStore(ABC):
-    """Port for tenant-, version-, and epoch-scoped result cache (P-03, S-03)."""
+    """Port for tenant-, version-, and epoch-scoped result cache (P-03, S-03, C16)."""
 
     @abstractmethod
     def get(self, key: str) -> dict[str, Any] | None:
@@ -114,6 +127,10 @@ class ICacheStore(ABC):
     @abstractmethod
     def invalidate_prefix(self, prefix: str) -> int:
         ...
+
+    def invalidate_pattern(self, pattern: str) -> int:
+        """Invalidate keys matching a glob pattern (e.g. `rag:*:app:42:*`)."""
+        return self.invalidate_prefix(pattern.rstrip("*"))
 
     @abstractmethod
     def health(self) -> dict[str, Any]:

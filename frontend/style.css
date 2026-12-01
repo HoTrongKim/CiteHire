@@ -1111,6 +1111,215 @@ button, input, select, textarea {
   font-size: 12px;
 }
 
+/* ================= Degraded Mode & System Alert Banners ================= */
+.alert-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-card);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.alert-banner-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-ink);
+}
+
+.alert-banner-err {
+  background: var(--err-bg);
+  border-color: var(--err-border);
+  color: var(--err-ink);
+}
+
+.alert-banner-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  display: inline-flex;
+}
+
+.alert-banner-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.alert-banner-body p {
+  color: var(--ink-secondary);
+}
+
+/* ================= Citation & Provenance Transparency ================= */
+.provenance-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.quote-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-card);
+  color: var(--ink-muted);
+}
+
+.chunk-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-card);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+}
+
+/* ================= JD Criteria Editor ================= */
+.criteria-editor {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-card);
+}
+
+.criteria-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.criteria-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 130px 92px 36px;
+  gap: 8px;
+  align-items: center;
+}
+
+.criteria-input,
+.criteria-kind {
+  min-height: 34px;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+
+.criteria-toggle {
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.criteria-remove {
+  min-height: 34px;
+  padding: 0;
+  width: 34px;
+  color: var(--err-ink);
+}
+
+.criteria-remove:hover:not(:disabled) {
+  background: var(--err-bg);
+  color: var(--err-ink);
+}
+
+/* ================= Batch CV Upload Progress & Polling ================= */
+.batch-progress {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-card);
+}
+
+.progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--border-card);
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+  transition: width 180ms ease;
+}
+
+.batch-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.batch-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-secondary);
+}
+
+.poll-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.poll-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pollPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes pollPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+
+.cv-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.cv-meta-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 @media (max-width: 1020px) {
   .li-shell {
     grid-template-columns: 220px minmax(0, 1fr);
@@ -1135,10 +1344,21 @@ button, input, select, textarea {
   .form-grid {
     grid-template-columns: 1fr;
   }
+  .criteria-row {
+    grid-template-columns: 1fr 1fr;
+  }
+  .criteria-input {
+    grid-column: 1 / -1;
+  }
+  .alert-banner {
+    flex-wrap: wrap;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
   }
 }

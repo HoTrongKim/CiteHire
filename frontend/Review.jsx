@@ -10,11 +10,14 @@ import {
   IconFileText,
   IconLayers,
   IconLock,
+  IconPlus,
   IconRefresh,
+  IconServer,
   IconShield,
   IconSparkles,
   IconTrash,
   IconXCircle,
+  IconZap,
 } from './icons';
 
 export const STATUS_META = {
@@ -27,10 +30,109 @@ export const STATUS_META = {
   hired: { label: 'Đã tuyển', tone: 'ok' },
   rejected: { label: 'Từ chối', tone: 'err' },
   withdrawn: { label: 'Đã rút hồ sơ', tone: 'err' },
-  queued: { label: 'Đang xử lý CV', tone: 'warn' },
+  pending: { label: 'Chờ trích xuất', tone: 'warn' },
+  ready: { label: 'Đã trích xuất', tone: 'ok' },
+  deleted: { label: 'Đã xóa', tone: 'err' },
+  queued: { label: 'Đang chờ xử lý', tone: 'warn' },
+  running: { label: 'Đang xử lý', tone: 'info' },
+  processing: { label: 'Đang xử lý', tone: 'info' },
+  succeeded: { label: 'Hoàn tất', tone: 'ok' },
   done: { label: 'Sẵn sàng AI', tone: 'ok' },
   failed: { label: 'Lỗi xử lý', tone: 'err' },
+  cancelled: { label: 'Đã hủy', tone: 'err' },
+  draft: { label: 'Bản nháp', tone: 'warn' },
+  open: { label: 'Đang tuyển', tone: 'ok' },
+  closed: { label: 'Đã đóng', tone: 'err' },
 };
+
+const G3_REVIEW_STATUSES = ['submitted', 'in_review', 'shortlisted', 'hired', 'rejected'];
+
+export const CRITERIA_KINDS = [
+  { value: 'skill', label: 'Kỹ năng' },
+  { value: 'experience', label: 'Kinh nghiệm' },
+  { value: 'education', label: 'Học vấn' },
+  { value: 'general', label: 'Chung' },
+];
+
+export const JOB_STATUS_OPTIONS = [
+  { value: 'open', label: 'Đang tuyển (open)' },
+  { value: 'draft', label: 'Bản nháp (draft)' },
+  { value: 'closed', label: 'Đã đóng (closed)' },
+];
+
+export function sanitizeCriteria(items) {
+  return (items || [])
+    .map((c) => ({
+      kind: ['skill', 'experience', 'education', 'general'].includes(c.kind) ? c.kind : 'general',
+      requirement: String(c.requirement || '').trim(),
+      required: Boolean(c.required),
+    }))
+    .filter((c) => c.requirement.length > 0);
+}
+
+function shortId(value, maxLen = 18) {
+  const s = String(value || '');
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, 8)}…${s.slice(-6)}`;
+}
+
+function normalizeBreakers(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((b, idx) => ({
+      name: b.name || b.dependency || `breaker-${idx + 1}`,
+      state: String(b.state || b.status || 'unknown').toLowerCase(),
+      failures: b.failures ?? b.failure_count ?? null,
+      cooldown: b.cooldown_remaining ?? b.cooldown_seconds ?? null,
+      lastError: b.last_error || null,
+    }));
+  }
+  if (typeof raw === 'object') {
+    const entries = [];
+    for (const [group, val] of Object.entries(raw)) {
+      if (typeof val === 'string') {
+        entries.push({ name: group, state: val.toLowerCase(), failures: null, cooldown: null, lastError: null });
+      } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+        if ('state' in val || 'status' in val) {
+          entries.push({
+            name: val.name || group,
+            state: String(val.state || val.status || 'unknown').toLowerCase(),
+            failures: val.failures ?? val.failure_count ?? null,
+            cooldown: val.cooldown_remaining ?? val.cooldown_seconds ?? null,
+            lastError: val.last_error || null,
+          });
+        } else {
+          const hostEntries = Object.entries(val);
+          if (hostEntries.length === 0) {
+            entries.push({ name: group, state: 'closed', failures: null, cooldown: null, lastError: null });
+          } else {
+            for (const [host, hostVal] of hostEntries) {
+              if (typeof hostVal === 'string') {
+                entries.push({
+                  name: `${group} (${host})`,
+                  state: hostVal.toLowerCase(),
+                  failures: null,
+                  cooldown: null,
+                  lastError: null,
+                });
+              } else if (hostVal && typeof hostVal === 'object') {
+                entries.push({
+                  name: `${group} (${host})`,
+                  state: String(hostVal.state || hostVal.status || 'unknown').toLowerCase(),
+                  failures: hostVal.failures ?? hostVal.failure_count ?? null,
+                  cooldown: hostVal.cooldown_remaining ?? hostVal.cooldown_seconds ?? null,
+                  lastError: hostVal.last_error || null,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+    return entries;
+  }
+  return [];
+}
 
 export function StatusBadge({ value }) {
   const key = (value || '').toLowerCase();
@@ -42,6 +144,100 @@ export function StatusBadge({ value }) {
       <Icon size={13} />
       {meta.label}
     </span>
+  );
+}
+
+export function CriteriaEditor({ criteria, onChange, onNormalize, normalizing = false }) {
+  function updateItem(idx, patch) {
+    const next = criteria.map((item, i) => (i === idx ? { ...item, ...patch } : item));
+    onChange(next);
+  }
+
+  function removeItem(idx) {
+    onChange(criteria.filter((_, i) => i !== idx));
+  }
+
+  function addItem() {
+    onChange([
+      ...criteria,
+      {
+        ordinal: criteria.length + 1,
+        kind: 'skill',
+        requirement: '',
+        required: true,
+      },
+    ]);
+  }
+
+  return (
+    <div className="criteria-editor">
+      <div className="row-actions" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+        <span className="field-hint" style={{ fontWeight: 600, color: 'var(--ink-secondary)' }}>
+          Tiêu chí đánh giá chuẩn hóa ({criteria.length})
+        </span>
+        <div className="row-actions">
+          {onNormalize && (
+            <button type="button" className="btn btn-outline btn-sm" onClick={onNormalize} disabled={normalizing}>
+              <IconSparkles size={14} />
+              {normalizing ? 'Đang chuẩn hóa…' : 'Chuẩn hóa tiêu chí'}
+            </button>
+          )}
+          <button type="button" className="btn btn-secondary btn-sm" onClick={addItem}>
+            <IconPlus size={14} /> Thêm tiêu chí
+          </button>
+        </div>
+      </div>
+
+      {criteria.length > 0 ? (
+        <div className="criteria-list">
+          {criteria.map((c, idx) => (
+            <div className="criteria-row" key={c.id || `crit-${idx}`}>
+              <input
+                className="input criteria-input"
+                aria-label={`Nội dung tiêu chí ${idx + 1}`}
+                value={c.requirement}
+                onChange={(e) => updateItem(idx, { requirement: e.target.value })}
+                placeholder="Nhập yêu cầu cụ thể (VD: 2+ năm Python/FastAPI)..."
+              />
+              <select
+                className="select criteria-kind"
+                aria-label={`Phân loại tiêu chí ${idx + 1}`}
+                value={c.kind || 'general'}
+                onChange={(e) => updateItem(idx, { kind: e.target.value })}
+              >
+                {CRITERIA_KINDS.map((k) => (
+                  <option key={k.value} value={k.value}>
+                    {k.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className={`btn btn-sm criteria-toggle ${c.required ? 'btn-outline' : 'btn-secondary'}`}
+                onClick={() => updateItem(idx, { required: !c.required })}
+                aria-pressed={Boolean(c.required)}
+                title="Nhấn để chuyển giữa Bắt buộc và Ưu tiên"
+              >
+                {c.required ? 'Bắt buộc' : 'Ưu tiên'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm criteria-remove"
+                onClick={() => removeItem(idx)}
+                aria-label={`Xóa tiêu chí ${idx + 1}`}
+                title="Xóa tiêu chí"
+              >
+                <IconTrash size={14} />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <p className="field-hint" style={{ margin: '2px 0 0' }}>
+          Nhấn <strong>Chuẩn hóa tiêu chí</strong> từ mô tả công việc hoặc <strong>Thêm tiêu chí</strong> để chỉnh từng yêu cầu trước khi lưu.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -107,13 +303,15 @@ export function CandidateHistory({ api, id }) {
 
 export function ReviewPanel({ api, application, refresh, notify }) {
   const id = application.id;
+  const initialStatus = G3_REVIEW_STATUSES.includes(application.status) ? application.status : 'in_review';
   const [reports, setReports] = useState([]);
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
   const [person, setPerson] = useState(null);
   const [history, setHistory] = useState([]);
-  const [status, setStatus] = useState(application.status || 'submitted');
+  const [status, setStatus] = useState(initialStatus);
   const [note, setNote] = useState('');
+  const [degradedInfo, setDegradedInfo] = useState(null);
 
   async function loadAll() {
     const [repList, histList] = await Promise.all([
@@ -126,9 +324,10 @@ export function ReviewPanel({ api, application, refresh, notify }) {
 
   useEffect(() => {
     setPerson(null);
-    setStatus(application.status || 'submitted');
+    setDegradedInfo(null);
+    setStatus(G3_REVIEW_STATUSES.includes(application.status) ? application.status : 'in_review');
     loadAll().catch((e) => notify(e.message));
-  }, [id]);
+  }, [id, application.status]);
 
   async function runAnalysis(e) {
     e.preventDefault();
@@ -139,9 +338,16 @@ export function ReviewPanel({ api, application, refresh, notify }) {
         body: JSON.stringify(question.trim() ? { question: question.trim() } : {}),
       });
       setQuestion('');
+      setDegradedInfo(null);
       await loadAll();
       notify('Đã hoàn tất phân tích độ phù hợp bằng AI.');
     } catch (e) {
+      if (e.status === 503 || e.status === 504) {
+        setDegradedInfo({
+          status: e.status,
+          message: e.message || 'Dịch vụ AI hoặc Vector DB tạm thời không phản hồi.',
+        });
+      }
       notify(e.message);
     } finally {
       setBusy(false);
@@ -194,6 +400,16 @@ export function ReviewPanel({ api, application, refresh, notify }) {
           <h3 style={{ margin: 0, fontSize: 18, color: 'var(--ink-primary)' }}>{application.job}</h3>
           <p className="muted" style={{ margin: '4px 0 0' }}>
             Hồ sơ <span className="mono">#{application.id}</span> · Tệp CV: <strong>{application.cv}</strong>
+            {application.jd_revision_id != null && (
+              <>
+                {' '}· <span className="mono">JD v{application.jd_revision_id}</span>
+              </>
+            )}
+            {application.access_epoch != null && (
+              <>
+                {' '}· <span className="mono">Epoch #{application.access_epoch}</span>
+              </>
+            )}
           </p>
         </div>
         <StatusBadge value={application.status} />
@@ -258,6 +474,30 @@ export function ReviewPanel({ api, application, refresh, notify }) {
         </p>
       </div>
 
+      {degradedInfo && (
+        <div className="alert-banner alert-banner-warn" role="alert" style={{ marginBottom: 12 }}>
+          <div className="alert-banner-icon">
+            <IconAlert size={18} />
+          </div>
+          <div className="alert-banner-body">
+            <strong>
+              Chế độ suy giảm AI tạm thời (HTTP {degradedInfo.status})
+            </strong>
+            <p style={{ margin: '4px 0 0' }}>
+              Dịch vụ AI / Vector DB hiện tạm gián đoạn ({degradedInfo.message}). Các nghiệp vụ tuyển dụng cốt lõi — quản lý JD, xem/tải CV gốc, xem hồ sơ ứng viên và lưu quyết định xét duyệt thủ công — vẫn hoạt động đầy đủ.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setDegradedInfo(null)}
+            aria-label="Đóng cảnh báo chế độ suy giảm"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
+
       <form onSubmit={runAnalysis} className="row-actions" style={{ marginBottom: 12 }}>
         <input
           className="input"
@@ -279,17 +519,50 @@ export function ReviewPanel({ api, application, refresh, notify }) {
         </div>
       ) : (
         reports.map((r) => {
-          const findings = r.result.findings || [];
+          const res = r.result || {};
+          const findings = res.findings || [];
           const matchedCount = findings.filter((f) => f.status === 'match').length;
+          const jdRev = res.jd_revision ?? application.jd_revision_id;
+          const cvVer = res.cv_version_id ?? application.cv_version_id ?? res.cv_id;
+          const epoch = res.access_epoch ?? application.access_epoch;
           return (
             <article className="report-card" key={r.id}>
               <div className="report-header">
-                <div>
+                <div style={{ flex: 1, minWidth: 0 }}>
                   <strong>{r.question}</strong>
-                  <div className="row-actions" style={{ marginTop: 6 }}>
-                    {r.result.model_version && <span className="badge mono">{r.result.model_version}</span>}
-                    {r.result.cached && <span className="badge badge-ok">Tải nhanh từ Cache</span>}
-                    {r.result.injection_flagged && (
+                  <div className="provenance-bar" aria-label="Thông tin truy xuất nguồn báo cáo">
+                    {jdRev != null && (
+                      <span className="badge mono" title={`Phiên bản JD nguồn: ${jdRev}`}>
+                        JD v{jdRev}
+                      </span>
+                    )}
+                    {cvVer != null && (
+                      <span className="badge mono" title={`Phiên bản CV nguồn: ${cvVer}`}>
+                        CV v{shortId(cvVer, 14)}
+                      </span>
+                    )}
+                    {epoch != null && (
+                      <span className="badge badge-info mono" title={`Kỷ nguyên quyền truy cập: ${epoch}`}>
+                        Epoch #{epoch}
+                      </span>
+                    )}
+                    {res.model_version && (
+                      <span className="badge mono" title={`Mô hình LLM: ${res.model_version}`}>
+                        Model: {res.model_version}
+                      </span>
+                    )}
+                    {res.prompt_version && (
+                      <span className="badge mono" title={`Phiên bản prompt: ${res.prompt_version}`}>
+                        Prompt: {res.prompt_version}
+                      </span>
+                    )}
+                    {res.embedding_version && (
+                      <span className="badge mono" title={`Mô hình nhúng: ${res.embedding_version}`}>
+                        Embed: {res.embedding_version}
+                      </span>
+                    )}
+                    {res.cached && <span className="badge badge-ok">Tải nhanh từ Cache</span>}
+                    {res.injection_flagged && (
                       <span className="badge badge-err">
                         <IconShield size={12} /> Đã chặn câu lệnh tiêm prompt
                       </span>
@@ -322,7 +595,7 @@ export function ReviewPanel({ api, application, refresh, notify }) {
                 </div>
               )}
 
-              {r.result.message && <p className="muted">{r.result.message}</p>}
+              {res.message && <p className="muted">{res.message}</p>}
 
               {findings.map((f, idx) => (
                 <div className="finding-item" key={idx}>
@@ -333,8 +606,13 @@ export function ReviewPanel({ api, application, refresh, notify }) {
                   {f.quote && (
                     <blockquote className="quote-box">
                       “{f.quote}”
-                      <div className="mono" style={{ marginTop: 4, color: 'var(--ink-muted)' }}>
-                        Vị trí trong CV: {f.location || 'CV'}
+                      <div className="quote-meta">
+                        <span className="mono">Vị trí trong CV: {f.location || 'CV'}</span>
+                        {f.source && (
+                          <span className="chunk-pill mono" title={`Chunk ID: ${f.source}`}>
+                            chunk_id: {shortId(f.source)}
+                          </span>
+                        )}
                       </div>
                     </blockquote>
                   )}
@@ -356,7 +634,6 @@ export function ReviewPanel({ api, application, refresh, notify }) {
             <option value="submitted">Đã nộp</option>
             <option value="in_review">Đang đánh giá</option>
             <option value="shortlisted">Vào vòng sau</option>
-            <option value="interview">Mời phỏng vấn</option>
             <option value="hired">Đã tuyển</option>
             <option value="rejected">Từ chối</option>
           </select>
@@ -402,12 +679,61 @@ export function ManageJob({ job, api, refresh, notify }) {
   const [editing, setEditing] = useState(false);
   const [versions, setVersions] = useState([]);
   const [showVersions, setShowVersions] = useState(false);
+  const [editTitle, setEditTitle] = useState(job.title || '');
+  const [editDesc, setEditDesc] = useState(job.description || '');
+  const [editStatus, setEditStatus] = useState(job.status || 'open');
+  const [editCriteria, setEditCriteria] = useState([]);
+  const [normalizing, setNormalizing] = useState(false);
+
+  const isClosed = (job.status || '').toLowerCase() === 'closed' || job.active === false;
+
+  function openEditor() {
+    if (isClosed) return;
+    if (!editing) {
+      setEditTitle(job.title || '');
+      setEditDesc(job.description || '');
+      setEditStatus(job.status || 'open');
+      setEditCriteria(
+        (job.criteria || []).map((c, idx) => ({
+          id: c.id,
+          ordinal: c.ordinal ?? idx + 1,
+          kind: c.kind || 'general',
+          requirement: c.requirement || '',
+          required: Boolean(c.required),
+        }))
+      );
+    }
+    setEditing(!editing);
+  }
+
+  async function normalizeEditCriteria() {
+    if (!editDesc.trim()) return;
+    setNormalizing(true);
+    try {
+      const res = await api('/jobs/normalize-criteria', {
+        method: 'POST',
+        body: JSON.stringify({ description: editDesc }),
+      });
+      setEditCriteria(res.criteria || []);
+      notify(`Đã chuẩn hóa ${res.criteria?.length || 0} tiêu chí.`);
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setNormalizing(false);
+    }
+  }
 
   return (
     <div style={{ width: '100%' }}>
       <div className="row-actions">
-        <button type="button" className="btn btn-outline btn-sm" onClick={() => setEditing(!editing)}>
-          {editing ? 'Đóng chỉnh sửa' : 'Chỉnh sửa JD'}
+        <button
+          type="button"
+          className="btn btn-outline btn-sm"
+          onClick={openEditor}
+          disabled={isClosed}
+          title={isClosed ? 'Tin tuyển dụng đã đóng không thể chỉnh sửa' : undefined}
+        >
+          {editing && !isClosed ? 'Đóng chỉnh sửa' : 'Chỉnh sửa JD'}
         </button>
         <button
           type="button"
@@ -426,9 +752,13 @@ export function ManageJob({ job, api, refresh, notify }) {
         <button
           type="button"
           className="btn btn-danger btn-sm"
+          disabled={isClosed}
+          title={isClosed ? 'Tin tuyển dụng đã được đóng' : undefined}
           onClick={async () => {
+            if (isClosed) return;
             try {
               await api(`/jobs/${job.id}`, { method: 'DELETE' });
+              setEditing(false);
               await refresh();
               notify('Đã đóng tin tuyển dụng.');
             } catch (e) {
@@ -436,19 +766,27 @@ export function ManageJob({ job, api, refresh, notify }) {
             }
           }}
         >
-          Đóng tin
+          {isClosed ? 'Đã đóng' : 'Đóng tin'}
         </button>
       </div>
 
-      {editing && (
+      {editing && !isClosed && (
         <form
           className="form-stack"
           style={{ marginTop: 12 }}
           onSubmit={async (e) => {
             e.preventDefault();
-            const values = Object.fromEntries(new FormData(e.currentTarget));
+            const cleaned = sanitizeCriteria(editCriteria);
             try {
-              await api(`/jobs/${job.id}`, { method: 'PUT', body: JSON.stringify(values) });
+              await api(`/jobs/${job.id}`, {
+                method: 'PUT',
+                body: JSON.stringify({
+                  title: editTitle,
+                  description: editDesc,
+                  status: editStatus,
+                  criteria: cleaned.length ? cleaned : undefined,
+                }),
+              });
               setEditing(false);
               await refresh();
               notify('Đã lưu phiên bản JD mới.');
@@ -457,14 +795,52 @@ export function ManageJob({ job, api, refresh, notify }) {
             }
           }}
         >
-          <div className="field">
-            <label htmlFor={`edit-title-${job.id}`}>Tiêu đề vị trí</label>
-            <input id={`edit-title-${job.id}`} className="input" name="title" defaultValue={job.title} required />
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor={`edit-title-${job.id}`}>Tiêu đề vị trí</label>
+              <input
+                id={`edit-title-${job.id}`}
+                className="input"
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor={`edit-status-${job.id}`}>Trạng thái tin tuyển dụng</label>
+              <select
+                id={`edit-status-${job.id}`}
+                className="select"
+                value={editStatus}
+                onChange={(e) => setEditStatus(e.target.value)}
+              >
+                {JOB_STATUS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
+
           <div className="field">
             <label htmlFor={`edit-desc-${job.id}`}>Yêu cầu công việc (mỗi yêu cầu 1 dòng)</label>
-            <textarea id={`edit-desc-${job.id}`} className="textarea" name="description" defaultValue={job.description} required />
+            <textarea
+              id={`edit-desc-${job.id}`}
+              className="textarea"
+              value={editDesc}
+              onChange={(e) => setEditDesc(e.target.value)}
+              required
+            />
           </div>
+
+          <CriteriaEditor
+            criteria={editCriteria}
+            onChange={setEditCriteria}
+            onNormalize={normalizeEditCriteria}
+            normalizing={normalizing}
+          />
+
           <div>
             <button type="submit" className="btn btn-primary btn-sm">
               Lưu phiên bản mới
@@ -475,20 +851,49 @@ export function ManageJob({ job, api, refresh, notify }) {
 
       {showVersions && versions.length > 0 && (
         <div className="timeline" style={{ marginTop: 12 }}>
-          {versions.map((v) => (
-            <div className="timeline-item" key={v.version}>
-              <strong>
-                <span className="mono">v{v.version}</span> {v.title}
-              </strong>
-              <p className="muted" style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap' }}>
-                {v.description}
-              </p>
-            </div>
-          ))}
+          {versions.map((v) => {
+            const verNo = v.version_no ?? v.version;
+            return (
+              <div className="timeline-item" key={v.id || verNo}>
+                <strong>
+                  <span className="mono">v{verNo}</span> {v.title}
+                </strong>
+                <p className="muted" style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap' }}>
+                  {v.description}
+                </p>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
   );
+}
+
+function BreakerBadge({ state }) {
+  const s = (state || 'unknown').toLowerCase();
+  if (s === 'closed') {
+    return (
+      <span className="badge badge-ok mono">
+        <IconCheck size={12} /> closed
+      </span>
+    );
+  }
+  if (s === 'half_open' || s === 'half-open') {
+    return (
+      <span className="badge badge-warn mono">
+        <IconAlert size={12} /> half_open
+      </span>
+    );
+  }
+  if (s === 'open') {
+    return (
+      <span className="badge badge-err mono">
+        <IconXCircle size={12} /> open
+      </span>
+    );
+  }
+  return <span className="badge mono">{s}</span>;
 }
 
 export function AdminConsole({ api, tab, notify }) {
@@ -527,31 +932,69 @@ export function AdminConsole({ api, tab, notify }) {
   );
 
   if (tab === 'health') {
+    const breakers = normalizeBreakers(services?.rag?.circuit_breakers);
+    const openBreakers = breakers.filter((b) => b.state === 'open' || b.state === 'half_open' || b.state === 'half-open');
+    const ragDown = services && services.rag?.status !== 'available';
+    const vectorsDown = services && services.rag?.vectors !== 'available';
+    const queueStatus = services?.queue?.status;
+    const queueDegraded = Boolean(
+      queueStatus && !['available', 'ok', 'healthy', 'online'].includes(String(queueStatus).toLowerCase())
+    );
+    const hasDegradation = Boolean(services && (ragDown || vectorsDown || openBreakers.length > 0 || queueDegraded));
+
+    const degradedReasons = [];
+    if (ragDown) degradedReasons.push(`AI/RAG (${services.rag?.status || 'unavailable'})`);
+    if (vectorsDown) degradedReasons.push(`Vector DB (${services.rag?.vectors || 'unavailable'})`);
+    if (openBreakers.length > 0) {
+      degradedReasons.push(`Circuit Breaker: ${openBreakers.map((b) => `${b.name}=${b.state}`).join(', ')}`);
+    }
+    if (queueDegraded) degradedReasons.push(`Hàng đợi (${queueStatus})`);
+
     return (
       <>
         <div className="page-header">
           <div>
             <h2>Giám sát hệ thống</h2>
-            <p>Trạng thái API, PostgreSQL, AI RAG, Qdrant, Redis và Worker xử lý CV.</p>
+            <p>Trạng thái API, PostgreSQL, AI RAG, Qdrant, Redis, Circuit Breaker, Outbox và Worker xử lý CV.</p>
           </div>
           {refreshBtn}
         </div>
+
+        {hasDegradation && (
+          <div className="alert-banner alert-banner-err" role="alert" style={{ marginBottom: 18 }}>
+            <div className="alert-banner-icon">
+              <IconAlert size={19} />
+            </div>
+            <div className="alert-banner-body">
+              <strong>Cảnh báo suy giảm dịch vụ (Degraded Mode — A-01/A-03)</strong>
+              <p style={{ margin: '4px 0 0' }}>
+                Thành phần gặp sự cố: <strong>{degradedReasons.join(' · ')}</strong>. Các API nghiệp vụ cốt lõi trên PostgreSQL (quản lý JD, tải CV, xét duyệt thủ công) vẫn duy trì độc lập.
+              </p>
+            </div>
+          </div>
+        )}
 
         {services && (
           <>
             <div className="kpi-grid">
               <div className="kpi-card">
                 <div className="kpi-label">CV đã lập chỉ mục</div>
-                <div className="kpi-value">{services.done}</div>
+                <div className="kpi-value">{services.done ?? 0}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Đang xử lý</div>
+                <div className="kpi-value" style={{ color: (services.running ?? 0) > 0 ? 'var(--accent)' : 'inherit' }}>
+                  {services.running ?? 0}
+                </div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">Đang chờ xử lý</div>
-                <div className="kpi-value">{services.queued}</div>
+                <div className="kpi-value">{services.queued ?? 0}</div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">Tác vụ lỗi</div>
-                <div className="kpi-value" style={{ color: services.failed > 0 ? 'var(--err-ink)' : 'inherit' }}>
-                  {services.failed}
+                <div className="kpi-value" style={{ color: (services.failed ?? 0) > 0 ? 'var(--err-ink)' : 'inherit' }}>
+                  {services.failed ?? 0}
                 </div>
               </div>
               <div className="kpi-card">
@@ -609,7 +1052,14 @@ export function AdminConsole({ api, tab, notify }) {
                   <div className="form-stack">
                     {services.workers.map((w) => (
                       <div className="row-actions" key={w.worker_id} style={{ justifyContent: 'space-between' }}>
-                        <span className="mono">{w.worker_id}</span>
+                        <div>
+                          <div className="mono">{w.worker_id}</div>
+                          {w.last_seen && (
+                            <div className="muted" style={{ fontSize: 12 }}>
+                              Nhịp gần nhất: {new Date(w.last_seen).toLocaleString('vi-VN')}
+                            </div>
+                          )}
+                        </div>
                         <span className={`badge ${w.status === 'online' ? 'badge-ok' : 'badge-err'}`}>{w.status}</span>
                       </div>
                     ))}
@@ -617,6 +1067,87 @@ export function AdminConsole({ api, tab, notify }) {
                 ) : (
                   <p className="muted">Đang chờ tín hiệu từ worker.</p>
                 )}
+              </div>
+
+              <div className="li-card li-card-pad">
+                <h3 style={{ margin: '0 0 12px', display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <IconZap size={17} /> Circuit Breakers (AI & Vector DB)
+                </h3>
+                {breakers.length > 0 ? (
+                  <div className="form-stack">
+                    {breakers.map((b) => (
+                      <div className="row-actions" key={b.name} style={{ justifyContent: 'space-between' }}>
+                        <div>
+                          <strong style={{ fontSize: 13.5 }}>{b.name}</strong>
+                          {(b.failures != null || b.cooldown != null) && (
+                            <div className="muted mono" style={{ fontSize: 11.5 }}>
+                              {b.failures != null ? `failures=${b.failures}` : ''}
+                              {b.failures != null && b.cooldown != null ? ' · ' : ''}
+                              {b.cooldown != null ? `cooldown=${b.cooldown}s` : ''}
+                            </div>
+                          )}
+                        </div>
+                        <BreakerBadge state={b.state} />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="form-stack">
+                    <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                      <span>LLM Provider</span>
+                      <BreakerBadge state={services.rag?.status === 'available' ? 'closed' : 'open'} />
+                    </div>
+                    <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                      <span>Vector DB</span>
+                      <BreakerBadge state={services.rag?.vectors === 'available' ? 'closed' : 'open'} />
+                    </div>
+                    <p className="field-hint" style={{ margin: 0 }}>
+                      Hiển thị trạng thái suy diễn khi dịch vụ RAG chưa trả chi tiết circuit_breakers.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="li-card li-card-pad">
+                <h3 style={{ margin: '0 0 12px', display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <IconServer size={17} /> Hàng đợi bền vững & Outbox
+                </h3>
+                <div className="form-stack">
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Queue Provider</span>
+                    <span className="badge mono">{services.queue?.provider || 'rabbitmq / outbox'}</span>
+                  </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Trạng thái hàng đợi</span>
+                    <span className={`badge ${queueDegraded ? 'badge-err' : 'badge-ok'}`}>
+                      {services.queue?.status || 'available'}
+                    </span>
+                  </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Outbox chờ đẩy (pending)</span>
+                    <span className={`badge mono ${(services.queue?.outbox_pending ?? 0) > 0 ? 'badge-warn' : 'badge-ok'}`}>
+                      {services.queue?.outbox_pending ?? 0}
+                    </span>
+                  </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Dead-Letter Queue (DLQ)</span>
+                    <span className={`badge mono ${(services.queue?.dlq_depth ?? 0) > 0 ? 'badge-err' : 'badge-ok'}`}>
+                      {services.queue?.dlq_depth ?? 0}
+                    </span>
+                  </div>
+                  <div className="divider" style={{ margin: '4px 0' }} />
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span className="muted">Tóm tắt tác vụ</span>
+                    <div className="row-actions" style={{ gap: 6 }}>
+                      <span className="badge badge-warn mono">queued: {services.queued ?? 0}</span>
+                      <span className="badge badge-info mono">running: {services.running ?? 0}</span>
+                      <span className="badge badge-ok mono">done: {services.done ?? 0}</span>
+                      <span className={`badge mono ${(services.failed ?? 0) > 0 ? 'badge-err' : ''}`}>
+                        failed: {services.failed ?? 0}
+                      </span>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </>
@@ -649,31 +1180,35 @@ export function AdminConsole({ api, tab, notify }) {
               </tr>
             </thead>
             <tbody>
-              {(data?.tasks || []).map((t) => (
-                <tr key={t.id}>
-                  <td className="mono">#{t.id}</td>
-                  <td className="mono">CV-{t.cv_id}</td>
-                  <td>{t.kind}</td>
-                  <td>
-                    <StatusBadge value={t.state} />
-                  </td>
-                  <td>{t.attempts}</td>
-                  <td className="mono">{t.error || '—'}</td>
-                  <td>
-                    {t.state === 'failed' ? (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => act(`/admin/tasks/${t.id}/retry`, 'POST', `Đã thử lại tác vụ #${t.id}.`)}
-                      >
-                        Thử lại
-                      </button>
-                    ) : (
-                      <span className="muted">—</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {(data?.tasks || []).map((t) => {
+                const taskStatus = t.status || t.state;
+                const taskError = t.last_error_code || t.error || '—';
+                return (
+                  <tr key={t.id}>
+                    <td className="mono">#{t.id}</td>
+                    <td className="mono">CV-{t.cv_id ?? t.cv_version_id ?? '—'}</td>
+                    <td>{t.kind}</td>
+                    <td>
+                      <StatusBadge value={taskStatus} />
+                    </td>
+                    <td>{t.attempts}</td>
+                    <td className="mono">{taskError}</td>
+                    <td>
+                      {taskStatus === 'failed' ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => act(`/admin/tasks/${t.id}/retry`, 'POST', `Đã thử lại tác vụ #${t.id}.`)}
+                        >
+                          Thử lại
+                        </button>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

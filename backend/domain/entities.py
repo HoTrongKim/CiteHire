@@ -1,4 +1,7 @@
-"""Core domain entities and value objects shared across Application and Infrastructure layers."""
+"""Core domain entities and value objects shared across Application and Infrastructure layers.
+
+INVARIANT (C-02): Pure Python stdlib only — zero third-party or infrastructure SDK imports.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -20,6 +23,7 @@ class AccessScope:
     cv_id: int
     jd_revision_id: int
     access_epoch: int
+    cv_version_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,12 @@ class EvidenceChunk:
     offset: int
     text: str
     score: float = 0.0
+    cv_version_id: int | None = None
+    doc_kind: str = "CV"
+    ordinal: int = 0
+    page_no: int | None = None
+    paragraph_no: int | None = None
+    embedding_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -68,8 +78,10 @@ class AnalysisRequest:
     criteria: list[str] = field(default_factory=list)
     tenant_id: int | None = None
     application_id: int | None = None
+    cv_version_id: int | None = None
     jd_revision_id: int | None = None
-    access_epoch: int = 1
+    access_epoch: int | None = 1
+    deadline_epoch: float | None = None
 
 
 @dataclass(frozen=True)

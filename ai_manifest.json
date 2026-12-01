@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "project": "CiteHire-G3",
+  "llm_provider": "gemini",
+  "supported_llm_providers": [
+    "gemini",
+    "openai",
+    "ollama"
+  ],
+  "model_version": "gemini:gemini-2.5-flash",
+  "default_models": {
+    "gemini": "gemini-2.5-flash",
+    "openai": "gpt-4o-mini",
+    "ollama": "llama3.1:8b"
+  },
+  "prompt_version": "v2.0-defensive-cited",
+  "embedding_provider": "gemini",
+  "supported_embedding_providers": [
+    "gemini",
+    "openai",
+    "ollama",
+    "local"
+  ],
+  "embedding_version": "gemini:gemini-embedding-001:768",
+  "embedding_model": "gemini-embedding-001",
+  "embedding_dimension": 768,
+  "vector_store_provider": "qdrant",
+  "supported_vector_providers": [
+    "qdrant",
+    "chroma",
+    "memory"
+  ],
+  "vector_collection": "cv_evidence_v1",
+  "guardrail_version": "v2.0-quarantined-reader",
+  "allowed_mime_types": [
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  ],
+  "max_file_bytes": 2097152,
+  "rollback_policy": {
+    "atomic_unit": [
+      "code",
+      "prompt_version",
+      "model_version",
+      "guardrail_version"
+    ],
+    "requires_reindex_on_change": [
+      "embedding_version",
+      "embedding_dimension",
+      "vector_collection"
+    ]
+  }
+}
