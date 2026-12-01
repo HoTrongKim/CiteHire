@@ -1,4 +1,8 @@
-"""Synthetic demo data seeder for TalentBridge (C-06: strictly synthetic CVs & JDs, idempotent).
+"""Synthetic demo data seeder for TalentBridge / CiteHire (C-06: strictly synthetic CVs & JDs, idempotent).
+
+Populates G3 v2.1 tables: users, organizations, memberships, jobs (org_id + active_jd_version_id),
+jd_versions, jd_criteria, cvs, cv_versions, applications (org_id + cv_version_id + jd_revision_id),
+application_history, processing_jobs, outbox_events, and audit_events.
 
 Run inside the API container:
     docker compose exec api python seed_demo.py
@@ -17,20 +21,15 @@ from sqlalchemy.orm import Session
 from application.criteria_service import normalize_jd_criteria
 from database import (
     Application,
-    Audit,
     CV,
-    JDCriterion,
+    CVVersion,
     Job,
-    JobScope,
-    Membership,
-    Organization,
-    ReviewEvent,
-    Revision,
-    Task,
     User,
     engine,
+    migrate_legacy_data,
 )
 from infrastructure.file_storage import LocalPrivateFileStorage
+from infrastructure.repositories import SQLAlchemyRepositoryAdapter
 
 passwords = PasswordHash.recommended()
 storage = LocalPrivateFileStorage(Path(os.getenv("FILE_ROOT", "/data/files")))
@@ -49,7 +48,7 @@ def _make_docx_bytes(heading: str, sections: list[tuple[str, list[str]]]) -> byt
 
 
 def _get_or_create_user(
-    db: Session,
+    repo: SQLAlchemyRepositoryAdapter,
     *,
     email: str,
     name: str,
@@ -59,124 +58,178 @@ def _get_or_create_user(
     profile_summary: str | None = None,
     org_name: str | None = None,
 ) -> tuple[User, int | None]:
-    user = db.scalar(select(User).where(User.email == email))
+    user = repo.get_user_by_email(email)
     if not user:
-        user = User(
+        user = repo.create_user(
             email=email,
             name=name,
             password_hash=passwords.hash(password),
             role=role,
             phone=phone,
             profile_summary=profile_summary,
-            active=True,
         )
-        db.add(user)
-        db.flush()
     org_id = None
     if role == "recruiter":
-        membership = db.get(Membership, user.id)
-        if membership:
-            org_id = membership.org_id
-        else:
-            org = Organization(name=org_name or name)
-            db.add(org)
-            db.flush()
-            db.add(Membership(user_id=user.id, org_id=org.id))
+        org_id = repo.get_primary_org_id(user.id)
+        if org_id is None:
+            org = repo.create_organization(org_name or name)
+            repo.add_or_update_membership(org.id, user.id, role="org_admin", status="active")
             org_id = org.id
     return user, org_id
 
 
-def _get_or_create_job(db: Session, *, owner: User, org_id: int, title: str, description: str) -> tuple[Job, int]:
-    job = db.scalar(select(Job).where(Job.owner_id == owner.id, Job.title == title))
+def _get_or_create_job(
+    repo: SQLAlchemyRepositoryAdapter,
+    *,
+    owner: User,
+    org_id: int,
+    title: str,
+    description: str,
+) -> tuple[Job, int]:
+    job = repo.db.scalar(select(Job).where(Job.owner_id == owner.id, Job.title == title))
     if job:
-        rev_id = db.scalar(select(Revision.id).where(Revision.job_id == job.id).order_by(Revision.id.desc()).limit(1))
-        return job, rev_id
-    job = Job(owner_id=owner.id, title=title, description=description, active=True)
-    db.add(job)
-    db.flush()
-    db.add(JobScope(job_id=job.id, org_id=org_id))
-    rev = Revision(job_id=job.id, title=title, description=description)
-    db.add(rev)
-    db.flush()
-    for spec in normalize_jd_criteria(description):
-        db.add(
-            JDCriterion(
-                revision_id=rev.id,
-                kind=spec.kind,
-                requirement=spec.requirement,
-                required=spec.required,
-                ordinal=spec.ordinal,
-            )
-        )
-    db.add(Audit(actor_id=owner.id, org_id=org_id, action=f"seed job {title}", outcome="success", resource_ref=f"job:{job.id}"))
+        if job.org_id is None:
+            job.org_id = org_id
+        latest = repo.get_latest_revision(job.id)
+        if latest and job.active_jd_version_id is None:
+            job.active_jd_version_id = latest.id
+        return job, (latest.id if latest else job.active_jd_version_id)
+
+    specs = [
+        {
+            "ordinal": s.ordinal,
+            "kind": s.kind,
+            "requirement": s.requirement,
+            "required": s.required,
+        }
+        for s in normalize_jd_criteria(description)
+    ]
+    job, rev = repo.create_job_with_version(
+        owner_id=owner.id,
+        org_id=org_id,
+        title=title,
+        description=description,
+        criteria=specs,
+        status="open",
+    )
+    repo.record_audit(
+        owner.id,
+        f"seed job {title}",
+        org_id=org_id,
+        outcome="success",
+        resource_ref=f"job:{job.id}",
+    )
     return job, rev.id
 
 
 def _get_or_create_cv(
-    db: Session,
+    repo: SQLAlchemyRepositoryAdapter,
     *,
     owner: User,
     filename: str,
     heading: str,
     sections: list[tuple[str, list[str]]],
-) -> CV:
-    existing = db.scalar(select(CV).where(CV.owner_id == owner.id, CV.filename == filename, CV.active == True))
+) -> tuple[CV, CVVersion]:
+    existing = repo.db.scalar(
+        select(CV).where(CV.owner_id == owner.id, CV.filename == filename, CV.active == True)
+    )
     if existing:
-        return existing
+        ver = repo.get_latest_cv_version(existing.id)
+        if ver is None:
+            ver = CVVersion(
+                cv_id=existing.id,
+                candidate_id=owner.id,
+                version_no=1,
+                object_key=existing.path,
+                sha256=existing.sha256 or ("0" * 64),
+                mime_type=existing.mime_type or "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                size_bytes=existing.size_bytes or 1,
+                extraction_status="pending",
+            )
+            repo.db.add(ver)
+            repo.flush()
+        return existing, ver
+
     raw_bytes = _make_docx_bytes(heading, sections)
     stored_path, sha256, mime_type, size_bytes = storage.validate_and_store(filename, raw_bytes)
-    cv = CV(
-        owner_id=owner.id,
+    cv, cv_version = repo.create_cv_with_version(
+        candidate_id=owner.id,
         filename=filename,
-        path=stored_path,
-        text="",
-        active=True,
+        object_key=stored_path,
         sha256=sha256,
         mime_type=mime_type,
         size_bytes=size_bytes,
     )
-    db.add(cv)
-    db.flush()
-    db.add(Task(cv_id=cv.id, kind="index"))
-    db.add(Audit(actor_id=owner.id, action="seed upload CV", outcome="success", resource_ref=f"cv:{cv.id}"))
-    return cv
+    repo.enqueue_processing_job(
+        cv_id=cv.id,
+        cv_version_id=cv_version.id,
+        kind="extract",
+        idempotency_key=f"extract:cv_ver:{cv_version.id}",
+        event_type="job.extract.queued",
+    )
+    repo.record_audit(
+        owner.id,
+        "seed upload CV",
+        outcome="success",
+        resource_ref=f"cv:{cv.id}",
+    )
+    return cv, cv_version
 
 
 def _get_or_create_application(
-    db: Session,
+    repo: SQLAlchemyRepositoryAdapter,
     *,
     candidate: User,
     job: Job,
+    org_id: int,
     rev_id: int,
     cv: CV,
+    cv_version: CVVersion,
     hr: User,
     status: str = "submitted",
     note: str = "",
 ) -> Application:
-    existing = db.scalar(select(Application).where(Application.job_id == job.id, Application.candidate_id == candidate.id))
+    existing = repo.get_application_for_job_and_candidate(job.id, candidate.id)
     if existing:
+        if existing.org_id is None:
+            existing.org_id = org_id
+        if existing.cv_version_id is None:
+            existing.cv_version_id = cv_version.id
         return existing
-    app = Application(
+
+    app_row = repo.create_application(
+        org_id=org_id,
         job_id=job.id,
-        cv_id=cv.id,
+        jd_version_id=rev_id,
         candidate_id=candidate.id,
-        jd_revision_id=rev_id,
-        status=status,
-        access_epoch=1,
+        cv_id=cv.id,
+        cv_version_id=cv_version.id,
+        initial_note="Ứng viên nộp hồ sơ trực tuyến",
     )
-    db.add(app)
-    db.flush()
-    db.add(ReviewEvent(application_id=app.id, actor_id=candidate.id, status="submitted", note="Ứng viên nộp hồ sơ trực tuyến"))
     if status != "submitted":
-        db.add(ReviewEvent(application_id=app.id, actor_id=hr.id, status=status, note=note))
-    return app
+        repo.update_application_status(app_row.id, hr.id, status, note)
+
+    repo.enqueue_processing_job(
+        cv_id=cv.id,
+        cv_version_id=cv_version.id,
+        application_id=app_row.id,
+        access_epoch=app_row.access_epoch,
+        kind="index",
+        idempotency_key=f"index:app:{app_row.id}:cv_ver:{cv_version.id}:epoch:{app_row.access_epoch}",
+        event_type="job.index.queued",
+    )
+    return app_row
 
 
 def seed() -> None:
+    migrate_legacy_data()
+
     with Session(engine) as db, db.begin():
+        repo = SQLAlchemyRepositoryAdapter(db)
+
         # 1. Two HR accounts belonging to two separate organizations (for S-01 multi-tenant testing)
         hr1, org1 = _get_or_create_user(
-            db,
+            repo,
             email="hr.vietcloud@demo.talentbridge.vn",
             name="Trần Minh Anh (HR VietCloud)",
             password="HRVietCloud@2026",
@@ -184,7 +237,7 @@ def seed() -> None:
             org_name="Công ty Công nghệ VietCloud",
         )
         hr2, org2 = _get_or_create_user(
-            db,
+            repo,
             email="hr.novapay@demo.talentbridge.vn",
             name="Nguyễn Bảo Ngọc (HR NovaPay)",
             password="HRNovaPay@2026",
@@ -194,7 +247,7 @@ def seed() -> None:
 
         # 2. Two Candidate accounts (synthetic profiles)
         cand1, _ = _get_or_create_user(
-            db,
+            repo,
             email="khoi.le@demo.talentbridge.vn",
             name="Lê Minh Khôi",
             password="Candidate@2026",
@@ -203,7 +256,7 @@ def seed() -> None:
             profile_summary="Kỹ sư phần mềm 3 năm kinh nghiệm Python/FastAPI, PostgreSQL, Docker và xây dựng hệ thống RAG.",
         )
         cand2, _ = _get_or_create_user(
-            db,
+            repo,
             email="ha.pham@demo.talentbridge.vn",
             name="Phạm Thu Hà",
             password="Candidate@2026",
@@ -214,7 +267,7 @@ def seed() -> None:
 
         # 3. Five Sample JDs with verifiable job-related criteria (FR-02 / FR-06)
         j1, r1 = _get_or_create_job(
-            db,
+            repo,
             owner=hr1,
             org_id=org1,
             title="Kỹ sư Backend Python / FastAPI",
@@ -227,7 +280,7 @@ def seed() -> None:
             ),
         )
         j2, r2 = _get_or_create_job(
-            db,
+            repo,
             owner=hr1,
             org_id=org1,
             title="Kỹ sư AI / RAG & Xử lý Ngôn ngữ Tự nhiên",
@@ -240,7 +293,7 @@ def seed() -> None:
             ),
         )
         j3, r3 = _get_or_create_job(
-            db,
+            repo,
             owner=hr1,
             org_id=org1,
             title="Kỹ sư DevOps & Hạ tầng Bảo mật",
@@ -252,7 +305,7 @@ def seed() -> None:
             ),
         )
         j4, r4 = _get_or_create_job(
-            db,
+            repo,
             owner=hr2,
             org_id=org2,
             title="Lập trình viên Frontend ReactJS",
@@ -264,7 +317,7 @@ def seed() -> None:
             ),
         )
         j5, r5 = _get_or_create_job(
-            db,
+            repo,
             owner=hr2,
             org_id=org2,
             title="Chuyên viên Kiểm thử Tự động (QA Automation)",
@@ -277,8 +330,8 @@ def seed() -> None:
         )
 
         # 4. Three Synthetic Sample CVs (.docx) with realistic content (and fake PII to verify redaction!)
-        cv1 = _get_or_create_cv(
-            db,
+        cv1, cv1_ver = _get_or_create_cv(
+            repo,
             owner=cand1,
             filename="CV_LeMinhKhoi_Backend_AI.docx",
             heading="LÊ MINH KHÔI — Backend & AI/RAG Engineer",
@@ -300,8 +353,8 @@ def seed() -> None:
             ],
         )
 
-        cv2 = _get_or_create_cv(
-            db,
+        cv2, cv2_ver = _get_or_create_cv(
+            repo,
             owner=cand1,
             filename="CV_LeMinhKhoi_DevOps.docx",
             heading="LÊ MINH KHÔI — DevOps & Infrastructure Engineer",
@@ -317,8 +370,8 @@ def seed() -> None:
             ],
         )
 
-        cv3 = _get_or_create_cv(
-            db,
+        cv3, cv3_ver = _get_or_create_cv(
+            repo,
             owner=cand2,
             filename="CV_PhamThuHa_Frontend_QA.docx",
             heading="PHẠM THU HÀ — Frontend ReactJS & QA Automation",
@@ -337,57 +390,70 @@ def seed() -> None:
             ],
         )
 
-        # 5. Four Sample Applications across both HR organizations
+        # 5. Five Sample Applications across both HR organizations
         _get_or_create_application(
-            db,
+            repo,
             candidate=cand1,
             job=j1,
+            org_id=org1,
             rev_id=r1,
             cv=cv1,
+            cv_version=cv1_ver,
             hr=hr1,
             status="in_review",
             note="Hồ sơ có kinh nghiệm trực tiếp về FastAPI, PostgreSQL và Qdrant; chờ đối chiếu bằng chứng chi tiết.",
         )
         _get_or_create_application(
-            db,
+            repo,
             candidate=cand1,
             job=j2,
+            org_id=org1,
             rev_id=r2,
             cv=cv1,
+            cv_version=cv1_ver,
             hr=hr1,
             status="submitted",
         )
         _get_or_create_application(
-            db,
+            repo,
             candidate=cand1,
             job=j3,
+            org_id=org1,
             rev_id=r3,
             cv=cv2,
+            cv_version=cv2_ver,
             hr=hr1,
             status="shortlisted",
             note="Phù hợp với tiêu chí Docker non-root và PostgreSQL streaming replication.",
         )
         _get_or_create_application(
-            db,
+            repo,
             candidate=cand2,
             job=j4,
+            org_id=org2,
             rev_id=r4,
             cv=cv3,
+            cv_version=cv3_ver,
             hr=hr2,
-            status="interview",
+            status="shortlisted",
             note="Kinh nghiệm React + Vite + WCAG rất sát yêu cầu; mời phỏng vấn kỹ thuật.",
         )
         _get_or_create_application(
-            db,
+            repo,
             candidate=cand2,
             job=j5,
+            org_id=org2,
             rev_id=r5,
             cv=cv3,
+            cv_version=cv3_ver,
             hr=hr2,
             status="submitted",
         )
 
-    print("Seeded demo accounts, 5 JDs, 3 synthetic DOCX CVs, and 5 applications successfully.")
+    print(
+        "Seeded demo accounts, 2 organizations, 5 JDs (with versions & criteria), "
+        "3 synthetic DOCX CVs (with cv_versions), 5 applications, processing_jobs, and outbox_events."
+    )
 
 
 if __name__ == "__main__":

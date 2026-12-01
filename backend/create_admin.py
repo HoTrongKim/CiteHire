@@ -4,21 +4,36 @@ from __future__ import annotations
 import os
 from getpass import getpass
 
-from sqlalchemy import select
+from pwdlib import PasswordHash
 from sqlalchemy.orm import Session
 
-from database import User, engine
-from main import passwords
+from database import engine, migrate_legacy_data
+from infrastructure.repositories import SQLAlchemyRepositoryAdapter
+
+passwords = PasswordHash.recommended()
 
 
 def create_admin(email: str, password: str) -> bool:
     email = email.strip().lower()
     if len(password) < 12 or "@" not in email:
         raise SystemExit("Invalid email or password (minimum 12 characters)")
+    migrate_legacy_data()
     with Session(engine) as db, db.begin():
-        if db.scalar(select(User).where(User.email == email)):
+        repo = SQLAlchemyRepositoryAdapter(db)
+        if repo.get_user_by_email(email):
             return False
-        db.add(User(name="Administrator", email=email, role="admin", password_hash=passwords.hash(password)))
+        user = repo.create_user(
+            email=email,
+            name="Administrator",
+            password_hash=passwords.hash(password),
+            role="admin",
+        )
+        repo.record_audit(
+            user.id,
+            "bootstrap admin account",
+            outcome="success",
+            resource_ref=f"user:{user.id}",
+        )
     return True
 
 

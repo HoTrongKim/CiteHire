@@ -10,11 +10,18 @@ from domain.ports import ILLMProvider
 from infrastructure.resilience import (
     CircuitBreaker,
     DependencyUnavailableError,
-    default_breaker,
+    llm_breaker,
     resilient_json_request,
 )
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.DOTALL)
+
+
+def default_llm_timeout() -> float:
+    try:
+        return max(0.5, float(os.getenv("LLM_TIMEOUT_SECONDS", "12.0")))
+    except ValueError:
+        return 12.0
 
 
 def extract_json_payload(raw_text: str) -> dict[str, Any]:
@@ -35,7 +42,12 @@ class GeminiLLMAdapter(ILLMProvider):
 
     BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 
-    def __init__(self, api_key: str | None = None, model: str | None = None, breaker: CircuitBreaker = default_breaker) -> None:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        breaker: CircuitBreaker = llm_breaker,
+    ) -> None:
         self._api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
         self._model = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
         self._breaker = breaker
@@ -54,10 +66,16 @@ class GeminiLLMAdapter(ILLMProvider):
     def _key(self) -> str:
         return self._api_key or os.getenv("GEMINI_API_KEY", "")
 
-    def generate_json(self, system_instruction: str, user_payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    def generate_json(
+        self,
+        system_instruction: str,
+        user_payload: dict[str, Any],
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         key = self._key()
         if not key:
             raise DependencyUnavailableError("LLM API key not configured")
+        eff_timeout = default_llm_timeout() if timeout is None else float(timeout)
         body = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"parts": [{"text": json.dumps(user_payload, ensure_ascii=False)}]}],
@@ -67,7 +85,7 @@ class GeminiLLMAdapter(ILLMProvider):
             "POST",
             f"{self.BASE_URL}{self._model}:generateContent",
             breaker=self._breaker,
-            timeout=timeout,
+            timeout=eff_timeout,
             headers={"x-goog-api-key": key},
             json=body,
         )
@@ -89,7 +107,7 @@ class OpenAILLMAdapter(ILLMProvider):
         api_key: str | None = None,
         model: str | None = None,
         base_url: str | None = None,
-        breaker: CircuitBreaker = default_breaker,
+        breaker: CircuitBreaker = llm_breaker,
     ) -> None:
         self._api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
         self._model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
@@ -107,10 +125,16 @@ class OpenAILLMAdapter(ILLMProvider):
     def is_configured(self) -> bool:
         return bool(self._api_key or os.getenv("OPENAI_API_KEY"))
 
-    def generate_json(self, system_instruction: str, user_payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    def generate_json(
+        self,
+        system_instruction: str,
+        user_payload: dict[str, Any],
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         key = self._api_key or os.getenv("OPENAI_API_KEY", "")
         if not key:
             raise DependencyUnavailableError("OpenAI API key not configured")
+        eff_timeout = default_llm_timeout() if timeout is None else float(timeout)
         body = {
             "model": self._model,
             "temperature": 0,
@@ -123,7 +147,7 @@ class OpenAILLMAdapter(ILLMProvider):
             "POST",
             f"{self._base_url}/chat/completions",
             breaker=self._breaker,
-            timeout=timeout,
+            timeout=eff_timeout,
             headers={"Authorization": f"Bearer {key}", "User-Agent": "TalentBridge/1.0"},
             json=body,
         )
@@ -144,7 +168,7 @@ class OllamaLLMAdapter(ILLMProvider):
         self,
         base_url: str | None = None,
         model: str | None = None,
-        breaker: CircuitBreaker = default_breaker,
+        breaker: CircuitBreaker = llm_breaker,
     ) -> None:
         self._base_url = (base_url or os.getenv("OLLAMA_URL", "http://ollama:11434")).rstrip("/")
         self._model = model or os.getenv("OLLAMA_MODEL", "llama3.1:8b")
@@ -161,7 +185,13 @@ class OllamaLLMAdapter(ILLMProvider):
     def is_configured(self) -> bool:
         return bool(self._base_url and self._model)
 
-    def generate_json(self, system_instruction: str, user_payload: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+    def generate_json(
+        self,
+        system_instruction: str,
+        user_payload: dict[str, Any],
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        eff_timeout = default_llm_timeout() if timeout is None else float(timeout)
         body = {
             "model": self._model,
             "stream": False,
@@ -176,7 +206,7 @@ class OllamaLLMAdapter(ILLMProvider):
             "POST",
             f"{self._base_url}/api/chat",
             breaker=self._breaker,
-            timeout=timeout,
+            timeout=eff_timeout,
             json=body,
         )
         try:
@@ -189,7 +219,7 @@ class OllamaLLMAdapter(ILLMProvider):
         return {"provider": self.provider_name, "model": self._model, "configured": self.is_configured()}
 
 
-def build_llm_provider(breaker: CircuitBreaker = default_breaker) -> ILLMProvider:
+def build_llm_provider(breaker: CircuitBreaker = llm_breaker) -> ILLMProvider:
     """Composition root factory: switch LLM provider purely by config (M-01)."""
     selected = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
     if selected == "openai":

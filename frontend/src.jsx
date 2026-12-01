@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   IconActivity,
@@ -17,8 +17,19 @@ import {
   IconUser,
   IconUsers,
 } from './icons';
-import { AdminConsole, CandidateHistory, ManageJob, ReviewPanel, StatusBadge } from './Review';
+import {
+  AdminConsole,
+  CandidateHistory,
+  CriteriaEditor,
+  JOB_STATUS_OPTIONS,
+  ManageJob,
+  ReviewPanel,
+  StatusBadge,
+  sanitizeCriteria,
+} from './Review';
 import './style.css';
+
+const PENDING_CV_STATES = new Set(['queued', 'running', 'pending', 'processing']);
 
 function initialsOf(name) {
   const parts = (name || 'TB').trim().split(/\s+/);
@@ -26,7 +37,26 @@ function initialsOf(name) {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-function JobFeedCard({ job, session, cvs, isApplied, onApply, onViewApplications, onOpenAuth, api, refresh, notify }) {
+function canManageJob(job, session, profile) {
+  if (session?.role !== 'recruiter') return false;
+  if (profile?.org_id && job.org_id) {
+    return job.org_id === profile.org_id;
+  }
+  return job.owner_id === session.id;
+}
+
+function isCvPending(cv) {
+  const idx = String(cv.index_status || '').toLowerCase();
+  const ext = String(cv.extraction_status || '').toLowerCase();
+  return PENDING_CV_STATES.has(idx) || PENDING_CV_STATES.has(ext);
+}
+
+function isCvReady(cv) {
+  const idx = String(cv.index_status || '').toLowerCase();
+  return idx === 'done' || idx === 'succeeded' || idx === 'indexed';
+}
+
+function JobFeedCard({ job, session, canManage, cvs, isApplied, onApply, onViewApplications, onOpenAuth, api, refresh, notify }) {
   const [expanded, setExpanded] = useState(false);
 
   // Build ONE clean requirement list (never repeating description + chips twice!)
@@ -36,6 +66,7 @@ function JobFeedCard({ job, session, cvs, isApplied, onApply, onViewApplications
         key: c.id || c.ordinal,
         text: c.requirement,
         required: c.required,
+        kind: c.kind,
       }));
     }
     return (job.description || '')
@@ -48,6 +79,8 @@ function JobFeedCard({ job, session, cvs, isApplied, onApply, onViewApplications
   const visibleItems = expanded ? items : items.slice(0, 3);
   const hiddenCount = Math.max(0, items.length - 3);
   const requiredCount = items.filter((i) => i.required).length;
+  const versionLabel = job.active_version_no ?? job.active_revision;
+  const jobStatus = job.status || 'open';
 
   return (
     <article className="li-card">
@@ -59,12 +92,15 @@ function JobFeedCard({ job, session, cvs, isApplied, onApply, onViewApplications
           <div>
             <h3 className="feed-post-title">{job.title}</h3>
             <p className="feed-post-sub">
-              Đang tuyển · {requiredCount} yêu cầu bắt buộc
+              {requiredCount} yêu cầu bắt buộc
               {items.length - requiredCount > 0 ? ` · ${items.length - requiredCount} điểm cộng` : ''}
             </p>
           </div>
         </div>
-        {job.active_revision && <span className="badge mono">JD v{job.active_revision}</span>}
+        <div className="row-actions" style={{ gap: 6 }}>
+          <StatusBadge value={jobStatus} />
+          {versionLabel != null && <span className="badge mono">JD v{versionLabel}</span>}
+        </div>
       </div>
 
       <div className="feed-post-body">
@@ -114,8 +150,11 @@ function JobFeedCard({ job, session, cvs, isApplied, onApply, onViewApplications
             style={{ width: '100%' }}
             onSubmit={(e) => {
               e.preventDefault();
-              const cvId = Number(new FormData(e.currentTarget).get('cv_id'));
-              if (cvId) onApply(job.id, cvId);
+              const rawCvId = String(new FormData(e.currentTarget).get('cv_id') || '').trim();
+              if (rawCvId) {
+                const cvId = /^\d+$/.test(rawCvId) ? Number(rawCvId) : rawCvId;
+                onApply(job.id, cvId);
+              }
             }}
           >
             <select
@@ -128,21 +167,21 @@ function JobFeedCard({ job, session, cvs, isApplied, onApply, onViewApplications
               <option value="">{cvs.length ? 'Chọn CV của bạn để nộp...' : 'Bạn chưa tải CV lên'}</option>
               {cvs.map((cv) => (
                 <option value={cv.id} key={cv.id}>
-                  {cv.filename} ({cv.index_status === 'done' ? 'Sẵn sàng AI' : 'Đang xử lý'})
+                  {cv.filename} (v{cv.version_no || 1} · {isCvReady(cv) ? 'Sẵn sàng AI' : 'Đang xử lý'})
                 </option>
               ))}
             </select>
-            <button type="submit" className="btn btn-primary btn-sm" disabled={!cvs.length}>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={!cvs.length || jobStatus !== 'open'}>
               Ứng tuyển ngay
             </button>
           </form>
         )}
 
-        {session?.role === 'recruiter' && session.id === job.owner_id && (
+        {session?.role === 'recruiter' && canManage && (
           <ManageJob job={job} api={api} refresh={refresh} notify={notify} />
         )}
 
-        {session?.role === 'recruiter' && session.id !== job.owner_id && (
+        {session?.role === 'recruiter' && !canManage && (
           <span className="muted">Tin tuyển dụng của tổ chức khác</span>
         )}
       </div>
@@ -167,7 +206,13 @@ function App() {
   const [selectedAppId, setSelectedAppId] = useState(null);
   const [showJobComposer, setShowJobComposer] = useState(false);
   const [draftDesc, setDraftDesc] = useState('');
+  const [draftStatus, setDraftStatus] = useState('open');
   const [previewCriteria, setPreviewCriteria] = useState([]);
+  const [normalizingDraft, setNormalizingDraft] = useState(false);
+  const [uploadingBatch, setUploadingBatch] = useState(false);
+  const [uploadBatch, setUploadBatch] = useState(null);
+  const [jobDetails, setJobDetails] = useState({});
+  const cvInputRef = useRef(null);
 
   function notify(msg) {
     setToast(msg);
@@ -188,14 +233,18 @@ function App() {
     if (response.ok && options.binary) return response.blob();
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new Error(typeof data.detail === 'string' ? data.detail : 'Yêu cầu không hợp lệ');
+      const err = new Error(typeof data.detail === 'string' ? data.detail : 'Yêu cầu không hợp lệ');
+      err.status = response.status;
+      err.detail = data.detail;
+      err.data = data;
+      throw err;
     }
     return data;
   }
 
   async function refresh() {
     try {
-      setJobs(await api(session?.role === 'recruiter' ? '/jobs?fresh=true' : '/jobs'));
+      setJobs(await api(session?.role === 'recruiter' ? '/jobs?fresh=true&include_drafts=true' : '/jobs'));
       if (session) {
         setProfile(await api('/me'));
         if (session.role !== 'admin') {
@@ -227,6 +276,53 @@ function App() {
     }
     refresh();
   }, [session]);
+
+  const hasPendingCvs = useMemo(() => cvs.some(isCvPending), [cvs]);
+
+  async function fetchProcessingJobs(cvList) {
+    const targets = (cvList || []).filter(
+      (cv) => cv.job_id && (isCvPending(cv) || String(cv.index_status || '').toLowerCase() === 'failed')
+    );
+    if (!targets.length) return;
+    const entries = await Promise.all(
+      targets.map(async (cv) => {
+        try {
+          const detail = await api(`/processing-jobs/${cv.job_id}`);
+          return [cv.job_id, detail];
+        } catch {
+          return null;
+        }
+      })
+    );
+    const updates = Object.fromEntries(entries.filter(Boolean));
+    if (Object.keys(updates).length) {
+      setJobDetails((prev) => ({ ...prev, ...updates }));
+    }
+  }
+
+  useEffect(() => {
+    if (session?.role === 'candidate' && cvs.length) {
+      fetchProcessingJobs(cvs);
+    }
+  }, [session, cvs]);
+
+  // Auto-poll /cvs every 4 seconds while any CV is queued/running/pending (FR-10, P-02)
+  useEffect(() => {
+    if (session?.role !== 'candidate' || !hasPendingCvs) return;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      try {
+        const latest = await api('/cvs');
+        if (!cancelled) setCvs(latest);
+      } catch {
+        // ignore transient polling failure
+      }
+    }, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [session, hasPendingCvs]);
 
   useEffect(() => {
     const syncHash = () => {
@@ -263,6 +359,7 @@ function App() {
     sessionStorage.removeItem('session');
     setSession(null);
     setPublicPage('home');
+    setUploadBatch(null);
     window.location.hash = '#/';
     notify('Đã đăng xuất an toàn.');
   }
@@ -274,8 +371,13 @@ function App() {
   }, [jobs, searchTerm]);
 
   const myJobs = useMemo(
-    () => (session?.role === 'recruiter' ? filteredJobs.filter((j) => j.owner_id === session.id) : filteredJobs),
-    [filteredJobs, session]
+    () => (session?.role === 'recruiter' ? filteredJobs.filter((j) => canManageJob(j, session, profile)) : filteredJobs),
+    [filteredJobs, session, profile]
+  );
+
+  const orgJobCount = useMemo(
+    () => (session?.role === 'recruiter' ? jobs.filter((j) => canManageJob(j, session, profile)).length : jobs.length),
+    [jobs, session, profile]
   );
 
   const appliedJobIds = useMemo(
@@ -300,6 +402,103 @@ function App() {
     }
   }
 
+  async function handleCvBatchUpload(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const files = Array.from(cvInputRef.current?.files || []);
+    if (!files.length || uploadingBatch) return;
+
+    const initialItems = files.map((file, idx) => ({
+      key: `${file.name}-${idx}`,
+      name: file.name,
+      status: 'pending',
+      message: '',
+      versionNo: null,
+      jobId: null,
+    }));
+
+    setUploadingBatch(true);
+    setUploadBatch({ total: files.length, completed: 0, failed: 0, items: initialItems });
+
+    let completed = 0;
+    let failed = 0;
+    const concurrency = Math.min(3, files.length);
+    let cursor = 0;
+
+    async function uploadOne(index) {
+      const file = files[index];
+      setUploadBatch((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((it, i) => (i === index ? { ...it, status: 'uploading' } : it)),
+            }
+          : prev
+      );
+
+      const fd = new FormData();
+      fd.append('file', file);
+      try {
+        const res = await api('/cvs', { method: 'POST', body: fd });
+        completed += 1;
+        setUploadBatch((prev) =>
+          prev
+            ? {
+                ...prev,
+                completed,
+                items: prev.items.map((it, i) =>
+                  i === index
+                    ? {
+                        ...it,
+                        status: 'done',
+                        versionNo: res.version_no || 1,
+                        jobId: res.job_id || null,
+                      }
+                    : it
+                ),
+              }
+            : prev
+        );
+      } catch (err) {
+        failed += 1;
+        setUploadBatch((prev) =>
+          prev
+            ? {
+                ...prev,
+                failed,
+                items: prev.items.map((it, i) =>
+                  i === index ? { ...it, status: 'error', message: err.message || 'Tải lên thất bại' } : it
+                ),
+              }
+            : prev
+        );
+      }
+    }
+
+    async function worker() {
+      while (cursor < files.length) {
+        const nextIndex = cursor;
+        cursor += 1;
+        await uploadOne(nextIndex);
+      }
+    }
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    setUploadingBatch(false);
+    form.reset();
+    await refresh();
+
+    if (failed === 0) {
+      notify(
+        files.length === 1
+          ? 'Đã tải CV lên thành công. Hệ thống đang xử lý ở nền.'
+          : `Đã tải lên ${completed}/${files.length} tệp CV. Hệ thống đang tự động cập nhật tiến trình xử lý.`
+      );
+    } else {
+      notify(`Hoàn tất tải lên: ${completed} thành công, ${failed} lỗi.`);
+    }
+  }
+
   async function applyJob(jobId, cvId) {
     try {
       await api('/applications', { method: 'POST', body: JSON.stringify({ job_id: jobId, cv_id: cvId }) });
@@ -313,6 +512,7 @@ function App() {
 
   async function handleNormalizePreview() {
     if (!draftDesc.trim()) return;
+    setNormalizingDraft(true);
     try {
       const res = await api('/jobs/normalize-criteria', {
         method: 'POST',
@@ -322,6 +522,8 @@ function App() {
       notify(`Đã chuẩn hóa ${res.criteria?.length || 0} tiêu chí.`);
     } catch (e) {
       notify(e.message);
+    } finally {
+      setNormalizingDraft(false);
     }
   }
 
@@ -590,7 +792,7 @@ function App() {
               {selectedApp && <ReviewPanel api={api} application={selectedApp} refresh={refresh} notify={notify} />}
             </div>
           ) : (
-            <div className="empty-state">Chưa có ứng viên nào nộp hồ sơ vào các tin tuyển dụng của bạn.</div>
+            <div className="empty-state">Chưa có ứng viên nào nộp hồ sơ vào các tin tuyển dụng của tổ chức bạn.</div>
           )}
         </main>
       ) : (
@@ -651,8 +853,8 @@ function App() {
                 <>
                   <div className="profile-stats">
                     <button type="button" className="profile-stat-row" onClick={() => setTab('feed')}>
-                      <span>Tin tuyển dụng của bạn</span>
-                      <strong>{jobs.filter((j) => j.owner_id === session.id).length}</strong>
+                      <span>{profile?.org_id ? 'Tin tuyển dụng tổ chức' : 'Tin tuyển dụng của bạn'}</span>
+                      <strong>{orgJobCount}</strong>
                     </button>
                     <button type="button" className="profile-stat-row" onClick={() => setTab('applications')}>
                       <span>Hồ sơ chờ xét duyệt</span>
@@ -728,25 +930,47 @@ function App() {
                         style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--border-card)' }}
                         onSubmit={(e) =>
                           handleFormSubmit(e, async (f) => {
+                            const cleaned = sanitizeCriteria(previewCriteria);
                             await api('/jobs', {
                               method: 'POST',
                               body: JSON.stringify({
                                 title: f.get('title'),
                                 description: f.get('description'),
-                                criteria: previewCriteria.length ? previewCriteria : undefined,
+                                status: draftStatus,
+                                criteria: cleaned.length ? cleaned : undefined,
                               }),
                             });
                             setDraftDesc('');
+                            setDraftStatus('open');
                             setPreviewCriteria([]);
                             setShowJobComposer(false);
                             notify('Đã đăng tin tuyển dụng thành công.');
                           })
                         }
                       >
-                        <div className="field">
-                          <label htmlFor="job-title">Tên vị trí tuyển dụng</label>
-                          <input id="job-title" className="input" name="title" placeholder="Ví dụ: Kỹ sư Backend Python / FastAPI" required />
+                        <div className="form-grid">
+                          <div className="field">
+                            <label htmlFor="job-title">Tên vị trí tuyển dụng</label>
+                            <input id="job-title" className="input" name="title" placeholder="Ví dụ: Kỹ sư Backend Python / FastAPI" required />
+                          </div>
+                          <div className="field">
+                            <label htmlFor="job-status">Trạng thái tin tuyển dụng</label>
+                            <select
+                              id="job-status"
+                              className="select"
+                              name="status"
+                              value={draftStatus}
+                              onChange={(e) => setDraftStatus(e.target.value)}
+                            >
+                              {JOB_STATUS_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
                         </div>
+
                         <div className="field">
                           <label htmlFor="job-desc">Yêu cầu công việc (viết mỗi tiêu chí trên 1 dòng)</label>
                           <textarea
@@ -759,23 +983,19 @@ function App() {
                             required
                           />
                         </div>
+
+                        <CriteriaEditor
+                          criteria={previewCriteria}
+                          onChange={setPreviewCriteria}
+                          onNormalize={handleNormalizePreview}
+                          normalizing={normalizingDraft}
+                        />
+
                         <div className="row-actions">
-                          <button type="button" className="btn btn-outline btn-sm" onClick={handleNormalizePreview}>
-                            Chuẩn hóa tiêu chí
-                          </button>
                           <button type="submit" className="btn btn-primary btn-sm">
                             Đăng tin ngay
                           </button>
                         </div>
-                        {previewCriteria.length > 0 && (
-                          <div className="chip-list">
-                            {previewCriteria.map((c) => (
-                              <span className={`chip ${c.required ? 'chip-req' : ''}`} key={c.ordinal}>
-                                {c.requirement} ({c.required ? 'Bắt buộc' : 'Ưu tiên'})
-                              </span>
-                            ))}
-                          </div>
-                        )}
                       </form>
                     )}
                   </div>
@@ -788,6 +1008,7 @@ function App() {
                       key={job.id}
                       job={job}
                       session={session}
+                      canManage={canManageJob(job, session, profile)}
                       cvs={cvs}
                       isApplied={appliedJobIds.has(job.id)}
                       onApply={applyJob}
@@ -812,7 +1033,7 @@ function App() {
                     <div>
                       <h2 style={{ margin: 0, fontSize: 19 }}>Kho CV của bạn</h2>
                       <p className="muted" style={{ margin: '3px 0 0' }}>
-                        Email, số điện thoại và số CCCD trong CV được ẩn tự động trước khi lập chỉ mục AI.
+                        Email, số điện thoại và số CCCD trong CV được ẩn tự động trước khi lập chỉ mục AI. Hỗ trợ tải nhiều tệp cùng lúc.
                       </p>
                     </div>
                     <button type="button" className="btn btn-secondary btn-sm" onClick={refresh}>
@@ -820,39 +1041,120 @@ function App() {
                     </button>
                   </div>
 
-                  <form
-                    onSubmit={(e) =>
-                      handleFormSubmit(e, async (f) => {
-                        await api('/cvs', { method: 'POST', body: f });
-                        notify('Đã tải CV lên thành công. Hệ thống đang xử lý ở nền.');
-                      })
-                    }
-                  >
+                  <form onSubmit={handleCvBatchUpload}>
                     <div className="upload-box">
                       <div className="field" style={{ flex: 1 }}>
-                        <label htmlFor="cv-file">Chọn tệp CV (PDF hoặc DOCX, tối đa 2 MB)</label>
-                        <input id="cv-file" className="input" type="file" name="file" accept=".pdf,.docx" required />
+                        <label htmlFor="cv-file">Chọn một hoặc nhiều tệp CV (PDF hoặc DOCX, tối đa 2 MB / tệp)</label>
+                        <input
+                          ref={cvInputRef}
+                          id="cv-file"
+                          className="input"
+                          type="file"
+                          name="file"
+                          accept=".pdf,.docx"
+                          multiple
+                          required
+                          disabled={uploadingBatch}
+                        />
                       </div>
-                      <button type="submit" className="btn btn-primary btn-sm">
-                        <IconUpload size={15} /> Tải CV lên
+                      <button type="submit" className="btn btn-primary btn-sm" disabled={uploadingBatch}>
+                        <IconUpload size={15} />
+                        {uploadingBatch ? 'Đang tải lên…' : 'Tải CV lên'}
                       </button>
                     </div>
                   </form>
+
+                  {uploadBatch && (
+                    <div className="batch-progress" aria-live="polite">
+                      <div className="row-actions" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                        <strong style={{ fontSize: 13 }}>
+                          Tiến độ tải lên: {uploadBatch.completed + uploadBatch.failed} / {uploadBatch.total} tệp
+                          {uploadBatch.failed > 0 ? ` (${uploadBatch.failed} lỗi)` : ''}
+                        </strong>
+                        {!uploadingBatch && (
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setUploadBatch(null)}>
+                            Ẩn
+                          </button>
+                        )}
+                      </div>
+                      <div className="progress-track" role="progressbar" aria-valuenow={uploadBatch.completed + uploadBatch.failed} aria-valuemin={0} aria-valuemax={uploadBatch.total}>
+                        <div
+                          className="progress-fill"
+                          style={{
+                            width: `${Math.round(((uploadBatch.completed + uploadBatch.failed) / Math.max(1, uploadBatch.total)) * 100)}%`,
+                          }}
+                        />
+                      </div>
+                      <ul className="batch-file-list">
+                        {uploadBatch.items.map((item) => (
+                          <li className="batch-file-item" key={item.key}>
+                            <span className="batch-file-name">{item.name}</span>
+                            {item.status === 'pending' && <span className="badge">Đang chờ</span>}
+                            {item.status === 'uploading' && <span className="badge badge-info">Đang tải…</span>}
+                            {item.status === 'done' && (
+                              <span className="badge badge-ok mono">
+                                Đã nhận · v{item.versionNo}
+                                {item.jobId ? ` · #${item.jobId}` : ''}
+                              </span>
+                            )}
+                            {item.status === 'error' && (
+                              <span className="badge badge-err" title={item.message}>
+                                Lỗi: {item.message}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {hasPendingCvs && (
+                    <div className="poll-indicator" role="status">
+                      <span className="poll-dot" aria-hidden="true" />
+                      <span>Đang tự động cập nhật trạng thái trích xuất & lập chỉ mục mỗi 4 giây…</span>
+                    </div>
+                  )}
                 </div>
 
                 {cvs.length ? (
                   cvs.map((cv) => (
                     <div className="li-card li-card-pad" key={cv.id}>
-                      <div className="row-actions" style={{ justifyContent: 'space-between' }}>
-                        <div className="row-actions">
+                      <div className="row-actions" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                        <div className="row-actions" style={{ alignItems: 'flex-start' }}>
                           <div className="org-logo">
                             <IconFileText size={20} />
                           </div>
                           <div>
-                            <strong>{cv.filename}</strong>
-                            <div className="row-actions" style={{ marginTop: 4 }}>
-                              <StatusBadge value={cv.index_status || 'queued'} />
-                              {cv.size_bytes && <span className="muted">{(cv.size_bytes / 1024).toFixed(1)} KB</span>}
+                            <div className="row-actions" style={{ gap: 6 }}>
+                              <strong>{cv.filename}</strong>
+                              <span
+                                className="badge badge-info mono"
+                                title={cv.cv_version_id ? `CV Version ID: ${cv.cv_version_id}` : `Phiên bản ${cv.version_no || 1}`}
+                              >
+                                v{cv.version_no || 1}
+                              </span>
+                            </div>
+                            <div className="cv-meta-row">
+                              {cv.extraction_status && (
+                                <span className="cv-meta-pair">
+                                  <span className="muted">Trích xuất:</span>
+                                  <StatusBadge value={cv.extraction_status} />
+                                </span>
+                              )}
+                              <span className="cv-meta-pair">
+                                <span className="muted">Chỉ mục:</span>
+                                <StatusBadge value={cv.index_status || 'queued'} />
+                              </span>
+                              {cv.size_bytes != null && <span className="muted">{(cv.size_bytes / 1024).toFixed(1)} KB</span>}
+                              {cv.job_id && (
+                                <span className="muted mono">
+                                  Job #{cv.job_id}
+                                  {jobDetails[cv.job_id]?.attempts != null ? ` · thử ${jobDetails[cv.job_id].attempts} lần` : ''}
+                                </span>
+                              )}
+                              {cv.job_id && jobDetails[cv.job_id]?.last_error_code && (
+                                <span className="badge badge-err mono">{jobDetails[cv.job_id].last_error_code}</span>
+                              )}
                             </div>
                           </div>
                         </div>

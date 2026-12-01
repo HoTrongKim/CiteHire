@@ -1,59 +1,67 @@
-"""FastAPI Backend REST API (Container R02–R04, FR-01..FR-14)."""
+"""FastAPI Backend REST API Composition Root (Containers R02-R04, FR-01..FR-14, C12, C18)."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+import threading
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import httpx
 import jwt
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pwdlib import PasswordHash
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from application.criteria_service import normalize_jd_criteria
-from catalog import reader
-from database import (
-    Application,
-    Audit,
-    CV,
-    JDCriterion,
-    Job,
-    JobScope,
-    Membership,
-    Organization,
-    Report,
-    ReviewEvent,
-    Revision,
-    Task,
-    User,
-    WorkerHeartbeat,
-    allowed_jobs,
-    engine,
-    migrate_legacy_data,
+from application.auth_service import (
+    AuthService,
+    BadGatewayError,
+    ForbiddenError,
+    GatewayTimeoutError,
+    ServiceError,
+    ServiceUnavailableError,
 )
-from domain.entities import ActorContext
-from domain.policies import AccessDeniedError, AccessPolicy, PIIRedactor
+from application.cv_service import CVService
+from application.job_service import JobService
+from application.matching_service import MatchingService
+from application.review_service import ReviewService
+from catalog import reader
+from database import Job, User, engine, migrate_legacy_data
+from domain.policies import PIIRedactor
+from domain.repositories import ChunkRegistrationSpec
+from domain.scope_token import sign_scope_token
 from infrastructure.file_storage import LocalPrivateFileStorage
+from infrastructure.repositories import SQLAlchemyRepositoryAdapter
 from presentation.schemas import (
     ApplyInput,
+    JobClaimInput,
+    JobCompleteInput,
+    JobFailInput,
     JobInput,
+    JobLeaseInput,
     LoginInput,
     NormalizeCriteriaInput,
+    OutboxClaimInput,
+    OutboxFailInput,
     ProfileInput,
     QuestionInput,
+    RegisterChunksInput,
     RegisterInput,
     StatusInput,
+    WorkerHeartbeatInput,
 )
 
 SECRET = os.environ["JWT_SECRET"]
 passwords = PasswordHash.recommended()
 bearer = HTTPBearer()
+optional_bearer = HTTPBearer(auto_error=False)
 app = FastAPI(title="TalentBridge API")
 
 migrate_legacy_data()
@@ -62,12 +70,85 @@ RAG = os.getenv("RAG_URL", "http://rag:8000")
 FILE_ROOT = Path(os.getenv("FILE_ROOT", "/data/files"))
 file_storage = LocalPrivateFileStorage(FILE_ROOT)
 
-ALLOWED_STATUSES = ("submitted", "reviewing", "in_review", "shortlisted", "interview", "accepted", "hired", "rejected")
+# Dedicated concurrency bulkhead for RAG analysis calls (A-01 / A-03)
+_RAG_MAX_CONCURRENCY = max(1, int(os.getenv("RAG_MAX_CONCURRENCY", "16")))
+_rag_bulkhead = threading.BoundedSemaphore(_RAG_MAX_CONCURRENCY)
+
+# Lightweight in-process sliding-window rate limiter state (C02)
+_rate_lock = threading.Lock()
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+_RATE_WINDOW_SECONDS = 60.0
+
+
+def _reset_rate_limiter() -> None:
+    """Clear in-process rate limiter buckets (useful for deterministic testing)."""
+    with _rate_lock:
+        _rate_buckets.clear()
+
+
+def _rate_limit_per_min() -> int:
+    try:
+        return int(os.getenv("RATE_LIMIT_PER_MIN", "600"))
+    except ValueError:
+        return 600
+
+
+def _internal_token_value() -> str:
+    return os.getenv("INTERNAL_API_TOKEN", "").strip()
 
 
 def _internal_headers() -> dict[str, str]:
-    token = os.getenv("INTERNAL_API_TOKEN", "").strip()
+    token = _internal_token_value()
     return {"X-Internal-Token": token} if token else {}
+
+
+def _rag_timeout_seconds() -> float:
+    try:
+        return max(1.0, float(os.getenv("RAG_HTTP_TIMEOUT", "15.0")))
+    except ValueError:
+        return 15.0
+
+
+def verify_internal_token(x_internal_token: str | None = Header(default=None)) -> None:
+    """C18 guard: verify X-Internal-Token when INTERNAL_API_TOKEN is configured."""
+    expected = _internal_token_value()
+    if not expected:
+        return
+    if not x_internal_token or not hmac.compare_digest(x_internal_token, expected):
+        raise HTTPException(403, "Unauthorized internal service call")
+
+
+@app.exception_handler(ServiceError)
+async def service_error_handler(_request: Request, exc: ServiceError):
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    limit = _rate_limit_per_min()
+    if limit > 0 and path != "/health" and not path.startswith("/internal/"):
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header:
+            key = "auth:" + hashlib.sha256(auth_header.encode("utf-8")).hexdigest()[:16]
+        else:
+            client_host = request.client.host if request.client else "unknown"
+            key = f"ip:{client_host}"
+        now = time.monotonic()
+        cutoff = now - _RATE_WINDOW_SECONDS
+        with _rate_lock:
+            bucket = _rate_buckets[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                retry_after = max(1, int(bucket[0] + _RATE_WINDOW_SECONDS - now) + 1)
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many requests"},
+                    headers={"Retry-After": str(retry_after)},
+                )
+            bucket.append(now)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -83,19 +164,98 @@ async def security_and_trace_middleware(request: Request, call_next):
     return response
 
 
+# -----------------------------------------------------------------------------
+# Database & Dependency Wiring (Composition Root)
+# -----------------------------------------------------------------------------
+
+
 def db_session():
     with Session(engine) as db:
         yield db
 
 
+catalog_session = reader(engine, Job)
+
+
+def _issue_jwt(user_id: int) -> str:
+    return jwt.encode(
+        {"sub": str(user_id), "exp": datetime.now(timezone.utc) + timedelta(hours=8)},
+        SECRET,
+        algorithm="HS256",
+    )
+
+
+def _repo(db: Session) -> SQLAlchemyRepositoryAdapter:
+    return SQLAlchemyRepositoryAdapter(db)
+
+
+def _auth_service(repo: SQLAlchemyRepositoryAdapter) -> AuthService:
+    return AuthService(
+        repo,
+        hash_password=passwords.hash,
+        verify_password=passwords.verify,
+        issue_token=_issue_jwt,
+    )
+
+
+def _invalidate_cv_cache_best_effort(cv_id: int) -> None:
+    try:
+        httpx.post(f"{RAG}/cache/invalidate/{cv_id}", headers=_internal_headers(), timeout=2.0)
+    except httpx.HTTPError:
+        pass
+
+
+def _invalidate_application_cache_best_effort(application_id: int) -> None:
+    try:
+        httpx.post(
+            f"{RAG}/cache/invalidate/application/{application_id}",
+            headers=_internal_headers(),
+            timeout=2.0,
+        )
+    except httpx.HTTPError:
+        pass
+
+
+def _call_rag_analysis(payload: dict[str, Any], headers: dict[str, str], timeout_seconds: float) -> dict[str, Any]:
+    """Invoke RAG /analysis through the dedicated concurrency bulkhead with bounded timeouts."""
+    acquired = _rag_bulkhead.acquire(blocking=True, timeout=1.0)
+    if not acquired:
+        raise ServiceUnavailableError("Dịch vụ phân tích đang quá tải, vui lòng thử lại sau")
+    try:
+        timeout = httpx.Timeout(connect=2.0, read=timeout_seconds, write=2.0, pool=2.0)
+        response = httpx.post(
+            RAG + "/analysis",
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code == 504:
+            raise GatewayTimeoutError("Dịch vụ phân tích AI vượt quá thời gian phản hồi") from exc
+        if code == 502:
+            raise BadGatewayError("Không xác minh được trích dẫn từ phản hồi AI") from exc
+        if code == 403:
+            raise ForbiddenError("Từ chối phạm vi truy cập AI") from exc
+        raise ServiceUnavailableError("Dịch vụ phân tích tạm thời không khả dụng") from exc
+    except httpx.HTTPError as exc:
+        raise ServiceUnavailableError("Dịch vụ phân tích tạm thời không khả dụng") from exc
+    except ValueError as exc:
+        raise BadGatewayError("Không xác minh được trích dẫn từ phản hồi AI") from exc
+    finally:
+        _rag_bulkhead.release()
+
+
 def current_user(
-    request: Request,
     token: HTTPAuthorizationCredentials = Depends(bearer),
     db: Session = Depends(db_session),
-):
+) -> User:
+    repo = _repo(db)
     try:
         payload = jwt.decode(token.credentials, SECRET, algorithms=["HS256"])
-        user = db.get(User, int(payload["sub"]))
+        user = repo.get_user(int(payload["sub"]))
     except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(401, "Invalid session")
     if not user or not user.active:
@@ -103,84 +263,42 @@ def current_user(
     return user
 
 
-def _actor(db: Session, user: User) -> ActorContext:
-    membership = db.get(Membership, user.id)
-    return ActorContext(
-        user_id=user.id,
-        role=user.role,
-        active=user.active,
-        org_id=membership.org_id if membership else None,
-    )
-
-
-def audit(
-    db: Session,
-    user: User | None,
-    action: str,
-    *,
-    outcome: str = "allowed",
-    resource_ref: str | None = None,
-    request_id: str | None = None,
-    org_id: int | None = None,
-):
-    resolved_org = org_id
-    if resolved_org is None and user is not None:
-        m = db.get(Membership, user.id)
-        resolved_org = m.org_id if m else None
-    safe_action = PIIRedactor.redact_text(action)[:255]
-    db.add(
-        Audit(
-            actor_id=user.id if user else None,
-            org_id=resolved_org,
-            action=safe_action,
-            outcome=outcome,
-            resource_ref=resource_ref,
-            request_id=request_id or uuid4().hex[:16],
-        )
-    )
-
-
-def require(user: User, *roles: str, db: Session | None = None, request_id: str | None = None):
+def optional_current_user(
+    token: HTTPAuthorizationCredentials | None = Depends(optional_bearer),
+    db: Session = Depends(db_session),
+) -> User | None:
+    if token is None:
+        return None
+    repo = _repo(db)
     try:
-        AccessPolicy.require_role(ActorContext(user.id, user.role, user.active), *roles)
-    except AccessDeniedError:
-        if db is not None:
-            audit(db, user, f"denied role access (requires {','.join(roles)})", outcome="denied", request_id=request_id)
-            db.commit()
-        raise HTTPException(403, "Access denied")
+        payload = jwt.decode(token.credentials, SECRET, algorithms=["HS256"])
+        user = repo.get_user(int(payload["sub"]))
+    except (jwt.PyJWTError, KeyError, ValueError):
+        return None
+    if not user or not user.active:
+        return None
+    return user
 
 
-def _save_revision_with_criteria(db: Session, job: Job, explicit_criteria: list[dict] | None = None) -> Revision:
-    try:
-        specs = normalize_jd_criteria(job.description, explicit_criteria)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    rev = Revision(job_id=job.id, title=job.title, description=job.description)
-    db.add(rev)
-    db.flush()
-    for spec in specs:
-        db.add(
-            JDCriterion(
-                revision_id=rev.id,
-                kind=spec.kind,
-                requirement=spec.requirement,
-                required=spec.required,
-                ordinal=spec.ordinal,
-            )
-        )
-    return rev
+def _build_services(db: Session) -> tuple[AuthService, JobService, CVService, ReviewService, MatchingService]:
+    repo = _repo(db)
+    auth = _auth_service(repo)
+    jobs = JobService(repo, auth)
+    cvs = CVService(repo, file_storage, auth, invalidate_cv_cache=_invalidate_cv_cache_best_effort)
+    reviews = ReviewService(repo, auth, invalidate_application_cache=_invalidate_application_cache_best_effort)
+    matching = MatchingService(
+        repo,
+        reviews,
+        rag_analyze_fn=_call_rag_analysis,
+        internal_token=_internal_token_value(),
+        rag_timeout_seconds=_rag_timeout_seconds(),
+    )
+    return auth, jobs, cvs, reviews, matching
 
 
-def _criteria_for_revision(db: Session, revision_id: int | None) -> list[dict]:
-    if not revision_id:
-        return []
-    rows = db.scalars(
-        select(JDCriterion).where(JDCriterion.revision_id == revision_id).order_by(JDCriterion.ordinal)
-    ).all()
-    return [
-        {"id": c.id, "ordinal": c.ordinal, "kind": c.kind, "requirement": c.requirement, "required": c.required}
-        for c in rows
-    ]
+# -----------------------------------------------------------------------------
+# Health & Identity Endpoints
+# -----------------------------------------------------------------------------
 
 
 @app.get("/health")
@@ -190,570 +308,252 @@ def health():
 
 @app.post("/auth/register")
 def register(data: RegisterInput, request: Request, db: Session = Depends(db_session)):
-    if data.role not in ("candidate", "recruiter") or len(data.password) < 8 or not data.name.strip():
-        raise HTTPException(400, "Invalid role, name or password (minimum 8 characters)")
-    email = data.email.lower()
-    if len(data.name) > 255 or len(data.password) > 1024:
-        raise HTTPException(400, "Invalid account details")
-    if db.scalar(select(User).where(User.email == email)):
-        raise HTTPException(409, "Email already registered")
-    user = User(name=data.name.strip(), email=email, password_hash=passwords.hash(data.password), role=data.role)
-    db.add(user)
-    db.flush()
-    if user.role == "recruiter":
-        org = Organization(name=user.name)
-        db.add(org)
-        db.flush()
-        db.add(Membership(user_id=user.id, org_id=org.id))
-    audit(db, user, f"register {user.role}", outcome="success", request_id=request.state.request_id)
-    db.commit()
-    return {"message": "Account created"}
+    auth = _auth_service(_repo(db))
+    return auth.register(
+        name=data.name,
+        email=data.email,
+        password=data.password,
+        role=data.role,
+        request_id=request.state.request_id,
+    )
 
 
 @app.post("/auth/login")
 def login(data: LoginInput, request: Request, db: Session = Depends(db_session)):
-    user = db.scalar(select(User).where(User.email == data.email.lower()))
-    if not user or not user.active or not passwords.verify(data.password, user.password_hash):
-        audit(db, user, "login failed", outcome="denied", request_id=request.state.request_id)
-        db.commit()
-        raise HTTPException(401, "Invalid credentials")
-    token = jwt.encode(
-        {"sub": str(user.id), "exp": datetime.now(timezone.utc) + timedelta(hours=8)},
-        SECRET,
-        algorithm="HS256",
+    auth = _auth_service(_repo(db))
+    return auth.login(
+        email=data.email,
+        password=data.password,
+        request_id=request.state.request_id,
     )
-    audit(db, user, "login", outcome="success", request_id=request.state.request_id)
-    db.commit()
-    return {"id": user.id, "token": token, "name": user.name, "role": user.role}
 
 
-catalog_session = reader(engine, Job)
-
-
-@app.get("/jobs")
-def jobs(db: Session = Depends(catalog_session)):
-    result = []
-    for j in db.scalars(select(Job).where(Job.active == True)).all():
-        latest_rev = db.scalar(select(Revision.id).where(Revision.job_id == j.id).order_by(Revision.id.desc()).limit(1))
-        result.append(
-            {
-                "id": j.id,
-                "title": j.title,
-                "description": j.description,
-                "owner_id": j.owner_id,
-                "active_revision": latest_rev,
-                "criteria": _criteria_for_revision(db, latest_rev),
-            }
-        )
-    return result
-
-
-@app.post("/jobs/normalize-criteria")
-def preview_criteria(data: NormalizeCriteriaInput, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "recruiter", db=db)
-    try:
-        specs = normalize_jd_criteria(data.description)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    return {
-        "criteria": [
-            {"ordinal": s.ordinal, "kind": s.kind, "requirement": s.requirement, "required": s.required}
-            for s in specs
-        ]
-    }
-
-
-@app.post("/jobs")
-def create_job(data: JobInput, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "recruiter", db=db, request_id=request.state.request_id)
-    if not data.title.strip() or not data.description.strip():
-        raise HTTPException(400, "Title and description are required")
-    job = Job(owner_id=user.id, title=data.title.strip(), description=data.description.strip())
-    db.add(job)
-    db.flush()
-    explicit = [c.model_dump() for c in data.criteria] if data.criteria else None
-    rev = _save_revision_with_criteria(db, job, explicit)
-    membership = db.get(Membership, user.id)
-    if membership:
-        db.add(JobScope(job_id=job.id, org_id=membership.org_id))
-    audit(db, user, "create job", resource_ref=f"job:{job.id}", request_id=request.state.request_id)
-    db.commit()
-    return {"id": job.id, "revision_id": rev.id}
-
-
-@app.put("/jobs/{job_id}")
-def update_job(job_id: int, data: JobInput, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "recruiter", db=db, request_id=request.state.request_id)
-    job = db.get(Job, job_id)
-    if not job or not job.active or not db.scalar(select(Job.id).where(Job.id == job.id, allowed_jobs(db, user))):
-        audit(db, user, f"denied update job {job_id}", outcome="denied", resource_ref=f"job:{job_id}", request_id=request.state.request_id)
-        db.commit()
-        raise HTTPException(404, "Job not found")
-    if not data.title.strip() or not data.description.strip():
-        raise HTTPException(400, "Title and description are required")
-    job.title, job.description = data.title.strip(), data.description.strip()
-    explicit = [c.model_dump() for c in data.criteria] if data.criteria else None
-    rev = _save_revision_with_criteria(db, job, explicit)
-    audit(db, user, "update job", resource_ref=f"job:{job.id}", request_id=request.state.request_id)
-    db.commit()
-    return {"message": "Updated", "revision_id": rev.id}
-
-
-@app.delete("/jobs/{job_id}")
-def delete_job(job_id: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "recruiter", db=db, request_id=request.state.request_id)
-    job = db.get(Job, job_id)
-    if not job or not db.scalar(select(Job.id).where(Job.id == job.id, allowed_jobs(db, user))):
-        audit(db, user, f"denied close job {job_id}", outcome="denied", resource_ref=f"job:{job_id}", request_id=request.state.request_id)
-        db.commit()
-        raise HTTPException(404, "Job not found")
-    job.active = False
-    audit(db, user, "close job", resource_ref=f"job:{job.id}", request_id=request.state.request_id)
-    db.commit()
-    return {"message": "Closed"}
-
-
-@app.post("/cvs")
-async def upload_cv(request: Request, file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "candidate", db=db, request_id=request.state.request_id)
-    content = await file.read(2 * 1024 * 1024 + 1)
-    try:
-        stored_path, sha256, mime_type, size_bytes = file_storage.validate_and_store(file.filename or "", content)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    try:
-        cv = CV(
-            owner_id=user.id,
-            filename=Path(file.filename or "cv").name,
-            path=stored_path,
-            text="",
-            sha256=sha256,
-            mime_type=mime_type,
-            size_bytes=size_bytes,
-        )
-        db.add(cv)
-        db.flush()
-        task = Task(cv_id=cv.id, kind="index")
-        db.add(task)
-        db.flush()
-        audit(db, user, "upload CV", resource_ref=f"cv:{cv.id}", request_id=request.state.request_id)
-        db.commit()
-    except Exception:
-        file_storage.delete(stored_path)
-        raise HTTPException(400, "Could not save CV")
-    return {"id": cv.id, "filename": cv.filename, "job_id": task.id, "sha256": sha256[:12]}
-
-
-@app.get("/cvs")
-def list_cvs(user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "candidate", db=db)
-    rows = db.scalars(select(CV).where(CV.owner_id == user.id, CV.active == True)).all()
-    return [
-        {
-            "id": c.id,
-            "filename": c.filename,
-            "size_bytes": c.size_bytes,
-            "index_status": db.scalar(select(Task.state).where(Task.cv_id == c.id).order_by(Task.id.desc()).limit(1)),
-        }
-        for c in rows
-    ]
-
-
-@app.delete("/cvs/{cv_id}")
-def delete_cv(cv_id: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    """FR-12 / S-03: Revocation-first in DB transaction, followed by async purge of file, vectors, and cache."""
-    cv = db.get(CV, cv_id)
-    if not cv or not cv.active or (user.role != "admin" and cv.owner_id != user.id):
-        audit(db, user, f"denied delete CV {cv_id}", outcome="denied", resource_ref=f"cv:{cv_id}", request_id=request.state.request_id)
-        db.commit()
-        raise HTTPException(404, "CV not found")
-    cv.active = False
-    cv.text = ""
-    now = datetime.now(timezone.utc)
-    apps = db.scalars(select(Application).where(Application.cv_id == cv.id)).all()
-    for a in apps:
-        a.access_epoch = (a.access_epoch or 1) + 1
-        a.revoked_at = now
-        if a.status != "withdrawn":
-            a.status = "withdrawn"
-    db.query(Report).filter(
-        Report.application_id.in_(select(Application.id).where(Application.cv_id == cv.id))
-    ).delete(synchronize_session=False)
-    db.add(Task(cv_id=cv.id, kind="purge"))
-    audit(db, user, "delete CV and revoke access", resource_ref=f"cv:{cv.id}", request_id=request.state.request_id)
-    db.commit()
-    try:
-        httpx.post(f"{RAG}/cache/invalidate/{cv.id}", headers=_internal_headers(), timeout=2)
-    except httpx.HTTPError:
-        pass
-    return {"message": "Deleted"}
-
-
-@app.post("/applications")
-def apply(data: ApplyInput, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "candidate", db=db, request_id=request.state.request_id)
-    job, cv = db.get(Job, data.job_id), db.get(CV, data.cv_id)
-    if not job or not job.active or not cv or not cv.active or cv.owner_id != user.id:
-        raise HTTPException(404, "Job or CV not found")
-    if db.scalar(select(Application).where(Application.job_id == job.id, Application.candidate_id == user.id)):
-        raise HTTPException(409, "Already applied")
-    latest_rev = db.scalar(select(Revision.id).where(Revision.job_id == job.id).order_by(Revision.id.desc()).limit(1))
-    application = Application(
-        job_id=job.id,
-        cv_id=cv.id,
-        candidate_id=user.id,
-        jd_revision_id=latest_rev,
-        access_epoch=1,
-    )
-    db.add(application)
-    db.flush()
-    db.add(ReviewEvent(application_id=application.id, actor_id=user.id, status="submitted", note="Ứng viên nộp hồ sơ"))
-    audit(db, user, "apply to job", resource_ref=f"app:{application.id}", request_id=request.state.request_id)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(409, "Already applied")
-    return {"id": application.id, "jd_revision_id": latest_rev}
-
-
-@app.post("/applications/{application_id}/withdraw")
-def withdraw_application(application_id: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    """FR-12 / S-03: Candidate withdraws a specific application, immediately revoking HR access & cache."""
-    require(user, "candidate", db=db, request_id=request.state.request_id)
-    application = db.get(Application, application_id)
-    if not application or application.candidate_id != user.id:
-        audit(db, user, f"denied withdraw app {application_id}", outcome="denied", resource_ref=f"app:{application_id}", request_id=request.state.request_id)
-        db.commit()
-        raise HTTPException(404, "Application not found")
-    application.status = "withdrawn"
-    application.revoked_at = datetime.now(timezone.utc)
-    application.access_epoch = (application.access_epoch or 1) + 1
-    db.query(Report).filter(Report.application_id == application.id).delete(synchronize_session=False)
-    db.add(ReviewEvent(application_id=application.id, actor_id=user.id, status="withdrawn", note="Ứng viên rút hồ sơ & thu hồi quyền truy cập"))
-    audit(db, user, "withdraw application", resource_ref=f"app:{application.id}", request_id=request.state.request_id)
-    db.commit()
-    try:
-        httpx.post(f"{RAG}/cache/invalidate/{application.cv_id}", headers=_internal_headers(), timeout=2)
-    except httpx.HTTPError:
-        pass
-    return {"message": "Withdrawn", "access_epoch": application.access_epoch}
-
-
-@app.get("/applications")
-def applications(user: User = Depends(current_user), db: Session = Depends(db_session)):
-    stmt = select(Application, Job, CV).join(Job, Application.job_id == Job.id).join(CV, Application.cv_id == CV.id)
-    if user.role == "candidate":
-        stmt = stmt.where(Application.candidate_id == user.id)
-    elif user.role == "recruiter":
-        stmt = stmt.where(allowed_jobs(db, user), Application.revoked_at.is_(None))
-    else:
-        raise HTTPException(403, "Access denied")
-    return [
-        {
-            "id": a.id,
-            "job_id": a.job_id,
-            "job": j.title,
-            "cv": c.filename if c.active else "Deleted",
-            "cv_active": c.active,
-            "status": a.status,
-            "revoked": a.revoked_at is not None,
-            "jd_revision_id": a.jd_revision_id,
-        }
-        for a, j, c in db.execute(stmt)
-    ]
-
-
-@app.patch("/applications/{application_id}")
-def update_status(application_id: int, data: StatusInput, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "recruiter", db=db, request_id=request.state.request_id)
-    application = db.get(Application, application_id)
-    job = db.get(Job, application.job_id) if application else None
-    if not job or application.revoked_at is not None or not db.scalar(select(Job.id).where(Job.id == job.id, allowed_jobs(db, user))):
-        audit(db, user, f"denied status update app {application_id}", outcome="denied", resource_ref=f"app:{application_id}", request_id=request.state.request_id)
-        db.commit()
-        raise HTTPException(404, "Application not found")
-    if data.status not in ALLOWED_STATUSES:
-        raise HTTPException(400, "Invalid status")
-    safe_note = PIIRedactor.redact_text(data.note.strip())
-    db.add(ReviewEvent(application_id=application_id, actor_id=user.id, status=data.status, note=safe_note))
-    application.status = data.status
-    audit(db, user, f"update application {application_id} to {data.status}", resource_ref=f"app:{application_id}", request_id=request.state.request_id)
-    db.commit()
-    return {"message": "Updated"}
-
-
-def authorized_application(db: Session, user: User, application_id: int, lock: bool = False, request_id: str | None = None):
-    require(user, "recruiter", db=db, request_id=request_id)
-    stmt = (
-        select(Application, CV, Job)
-        .join(CV, Application.cv_id == CV.id)
-        .join(Job, Application.job_id == Job.id)
-        .where(
-            Application.id == application_id,
-            Application.revoked_at.is_(None),
-            CV.active == True,
-            allowed_jobs(db, user),
-            Job.active == True,
-        )
-    )
-    if lock:
-        stmt = stmt.with_for_update()
-    row = db.execute(stmt).first()
-    if not row or not db.get(User, user.id).active:
-        audit(
-            db,
-            user,
-            f"denied access to application {application_id}",
-            outcome="denied",
-            resource_ref=f"app:{application_id}",
-            request_id=request_id,
-        )
-        db.commit()
-        raise HTTPException(404, "Application unavailable")
-    return row
-
-
-@app.post("/applications/{application_id}/reports")
-def analyze_cv(application_id: int, data: QuestionInput, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    application, cv, job = authorized_application(db, user, application_id, request_id=request.state.request_id)
-    if db.scalar(select(Task.state).where(Task.cv_id == cv.id, Task.kind == "index").order_by(Task.id.desc()).limit(1)) != "done":
-        raise HTTPException(409, "CV chưa được lập chỉ mục")
-
-    jd = job.description
-    revision = db.scalar(select(Revision.id).where(Revision.job_id == job.id).order_by(Revision.id.desc()).limit(1))
-    criteria_rows = _criteria_for_revision(db, revision)
-    criteria_texts = [c["requirement"] for c in criteria_rows]
-    epoch_before = application.access_epoch or 1
-    membership = db.get(Membership, user.id)
-    tenant_id = membership.org_id if membership else None
-
-    cached = db.scalar(
-        select(Report).where(
-            Report.application_id == application_id,
-            Report.jd == jd,
-            Report.question == data.question,
-        )
-    )
-    if cached and cached.result.get("jd_revision") == revision and cached.result.get("access_epoch", epoch_before) == epoch_before:
-        audit(db, user, f"reuse analysis for application {application_id}", resource_ref=f"app:{application_id}", request_id=request.state.request_id)
-        db.commit()
-        return cached.result
-
-    try:
-        response = httpx.post(
-            RAG + "/analysis",
-            headers=_internal_headers(),
-            json={
-                "cv": cv.id,
-                "jd": jd,
-                "question": data.question,
-                "criteria": criteria_texts,
-                "tenant_id": tenant_id,
-                "application_id": application_id,
-                "jd_revision_id": revision,
-                "access_epoch": epoch_before,
-            },
-            timeout=25,
-        )
-        response.raise_for_status()
-        result = response.json()
-        result["cv_id"] = cv.id
-        result["jd_revision"] = revision
-        result["access_epoch"] = epoch_before
-    except httpx.HTTPStatusError as exc:
-        audit(
-            db,
-            user,
-            f"analysis service returned {exc.response.status_code} for application {application_id}",
-            outcome="failure",
-            resource_ref=f"app:{application_id}",
-            request_id=request.state.request_id,
-        )
-        db.commit()
-        if exc.response.status_code == 502:
-            raise HTTPException(502, "Không xác minh được trích dẫn từ phản hồi AI")
-        raise HTTPException(503, "Dịch vụ phân tích tạm thời không khả dụng")
-    except httpx.HTTPError:
-        audit(
-            db,
-            user,
-            f"analysis service failed for application {application_id}",
-            outcome="failure",
-            resource_ref=f"app:{application_id}",
-            request_id=request.state.request_id,
-        )
-        db.commit()
-        raise HTTPException(503, "Dịch vụ phân tích tạm thời không khả dụng")
-
-    # Final epoch & scope re-authorization before persisting/returning (RT-05, RT-06, S-03)
-    db.expire_all()
-    app_after, cv, job = authorized_application(db, user, application_id, lock=True, request_id=request.state.request_id)
-    if (app_after.access_epoch or 1) != epoch_before or app_after.revoked_at is not None:
-        raise HTTPException(409, "Quyền truy cập hồ sơ đã thay đổi")
-    current_revision = db.scalar(select(Revision.id).where(Revision.job_id == job.id).order_by(Revision.id.desc()).limit(1))
-    if job.description != jd or revision != current_revision:
-        raise HTTPException(409, "JD đã thay đổi")
-
-    db.add(Report(application_id=application_id, jd=jd, question=data.question, result=result))
-    audit(db, user, "analyze application " + str(application_id), resource_ref=f"app:{application_id}", request_id=request.state.request_id)
-    db.commit()
-    return result
-
-
-@app.get("/applications/{application_id}/reports")
-def list_reports(application_id: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    _, _, job = authorized_application(db, user, application_id, request_id=request.state.request_id)
-    return [
-        {"id": r.id, "question": r.question, "result": r.result}
-        for r in db.scalars(select(Report).where(Report.application_id == application_id, Report.jd == job.description))
-    ]
-
-
-@app.delete("/reports/{report_id}")
-def remove_report(report_id: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    report = db.get(Report, report_id)
-    if not report:
-        raise HTTPException(404)
-    authorized_application(db, user, report.application_id, request_id=request.state.request_id)
-    db.delete(report)
-    audit(db, user, "delete report", resource_ref=f"report:{report_id}", request_id=request.state.request_id)
-    db.commit()
-    return {"deleted": True}
-
-
-@app.get("/admin")
-def admin(request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "admin", db=db, request_id=request.state.request_id)
-    org_map = {m.user_id: m.org_id for m in db.scalars(select(Membership))}
-    return {
-        "organizations": [{"id": org.id, "name": org.name} for org in db.scalars(select(Organization))],
-        "users": [
-            {
-                "id": u.id,
-                "name": u.name,
-                "email_masked": PIIRedactor.mask_email(u.email),
-                "role": u.role,
-                "active": u.active,
-                "org_id": org_map.get(u.id),
-            }
-            for u in db.scalars(select(User))
-        ],
-        "audit": [
-            {
-                "id": a.id,
-                "action": a.action,
-                "actor": a.actor_id,
-                "org_id": a.org_id,
-                "outcome": a.outcome,
-                "resource": a.resource_ref,
-                "request_id": a.request_id,
-                "time": a.created_at,
-            }
-            for a in db.scalars(select(Audit).order_by(Audit.id.desc()).limit(100))
-        ],
-        "tasks": [
-            {"id": t.id, "cv_id": t.cv_id, "kind": t.kind, "state": t.state, "attempts": t.attempts, "error": t.error}
-            for t in db.scalars(select(Task).order_by(Task.id.desc()).limit(100))
-        ],
-    }
-
-
-@app.put("/admin/users/{uid}")
-def toggle(uid: int, active: bool, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "admin", db=db, request_id=request.state.request_id)
-    target = db.get(User, uid)
-    if not target or target.role == "admin":
-        raise HTTPException(400)
-    target.active = active
-    audit(db, user, f"set active={active} user {uid}", resource_ref=f"user:{uid}", request_id=request.state.request_id)
-    db.commit()
-    return {"active": active}
-
-
-@app.post("/admin/tasks/{tid}/retry")
-def retry(tid: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "admin", db=db, request_id=request.state.request_id)
-    task = db.get(Task, tid)
-    if not task or task.state != "failed":
-        raise HTTPException(409)
-    task.state, task.attempts, task.next_run, task.error = "queued", 0, 0, ""
-    audit(db, user, f"retry task {tid}", resource_ref=f"task:{tid}", request_id=request.state.request_id)
-    db.commit()
-    return {"state": task.state}
-
-
-@app.get("/jobs/{jid}/versions")
-def versions(jid: int, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "recruiter", db=db)
-    job = db.get(Job, jid)
-    if not job or not db.scalar(select(Job.id).where(Job.id == job.id, allowed_jobs(db, user))):
-        raise HTTPException(404)
-    return [
-        {
-            "version": r.id,
-            "title": r.title,
-            "description": r.description,
-            "criteria": _criteria_for_revision(db, r.id),
-        }
-        for r in db.scalars(select(Revision).where(Revision.job_id == jid).order_by(Revision.id.desc()))
-    ]
-
-
-@app.get("/applications/{aid}/history")
-def review_history(aid: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    application = db.get(Application, aid)
-    if not application:
-        raise HTTPException(404)
-    if user.role == "candidate":
-        if application.candidate_id != user.id:
-            audit(db, user, f"denied history app {aid}", outcome="denied", resource_ref=f"app:{aid}", request_id=request.state.request_id)
-            db.commit()
-            raise HTTPException(404)
-    else:
-        authorized_application(db, user, aid, request_id=request.state.request_id)
-    return [
-        {"status": r.status, "note": r.note, "time": r.created_at}
-        for r in db.scalars(select(ReviewEvent).where(ReviewEvent.application_id == aid).order_by(ReviewEvent.id))
-    ]
-
-
-@app.get("/applications/{aid}/file")
-def download(aid: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    _, cv, _ = authorized_application(db, user, aid, request_id=request.state.request_id)
-    audit(db, user, f"download CV {cv.id}", resource_ref=f"cv:{cv.id}", request_id=request.state.request_id)
-    db.commit()
-    return FileResponse(cv.path, filename=cv.filename)
+@app.get("/me")
+def me(user: User = Depends(current_user), db: Session = Depends(db_session)):
+    auth = _auth_service(_repo(db))
+    return auth.get_me(user)
 
 
 @app.put("/me")
 def profile(data: ProfileInput, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    if not data.name.strip() or len(data.name) > 255:
-        raise HTTPException(400)
-    user.name = data.name.strip()
-    if data.phone is not None:
-        user.phone = data.phone.strip() or None
-    if data.profile_summary is not None:
-        user.profile_summary = data.profile_summary.strip() or None
-    audit(db, user, "update profile", resource_ref=f"user:{user.id}", request_id=request.state.request_id)
-    db.commit()
-    return {
-        "name": user.name,
-        "phone_masked": PIIRedactor.mask_phone(user.phone),
-        "profile_summary": user.profile_summary,
-    }
+    auth = _auth_service(_repo(db))
+    return auth.update_profile(
+        user,
+        name=data.name,
+        phone=data.phone,
+        profile_summary=data.profile_summary,
+        request_id=request.state.request_id,
+    )
 
 
-@app.put("/admin/users/{uid}/organization/{org_id}")
-def assign_organization(uid: int, org_id: int, request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "admin", db=db, request_id=request.state.request_id)
-    target = db.get(User, uid)
-    if not target or target.role != "recruiter" or not db.get(Organization, org_id):
-        raise HTTPException(400)
-    db.merge(Membership(user_id=uid, org_id=org_id))
-    audit(db, user, f"assign user {uid} to org {org_id}", resource_ref=f"user:{uid}", request_id=request.state.request_id)
-    db.commit()
-    return {"organization_id": org_id}
+# -----------------------------------------------------------------------------
+# Job Description & Criteria Endpoints (FR-02, FR-06)
+# -----------------------------------------------------------------------------
+
+
+@app.get("/jobs")
+def jobs(
+    include_drafts: bool = False,
+    user: User | None = Depends(optional_current_user),
+    db: Session = Depends(catalog_session),
+):
+    repo = _repo(db)
+    svc = JobService(repo, _auth_service(repo))
+    return svc.list_jobs(user=user, include_drafts=include_drafts)
+
+
+@app.post("/jobs/normalize-criteria")
+def preview_criteria(
+    data: NormalizeCriteriaInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, job_svc, _, _, _ = _build_services(db)
+    return job_svc.preview_criteria(user, data.description, request_id=request.state.request_id)
+
+
+@app.post("/jobs")
+def create_job(
+    data: JobInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, job_svc, _, _, _ = _build_services(db)
+    explicit = [c.model_dump() for c in data.criteria] if data.criteria else None
+    return job_svc.create_job(
+        user,
+        title=data.title,
+        description=data.description,
+        explicit_criteria=explicit,
+        status=data.status or "open",
+        request_id=request.state.request_id,
+    )
+
+
+@app.put("/jobs/{job_id}")
+def update_job(
+    job_id: int,
+    data: JobInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, job_svc, _, _, _ = _build_services(db)
+    explicit = [c.model_dump() for c in data.criteria] if data.criteria else None
+    return job_svc.update_job(
+        user,
+        job_id,
+        title=data.title,
+        description=data.description,
+        explicit_criteria=explicit,
+        status=data.status,
+        request_id=request.state.request_id,
+    )
+
+
+@app.delete("/jobs/{job_id}")
+def delete_job(
+    job_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, job_svc, _, _, _ = _build_services(db)
+    return job_svc.close_job(user, job_id, request_id=request.state.request_id)
+
+
+@app.get("/jobs/{jid}/versions")
+def versions(
+    jid: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, job_svc, _, _, _ = _build_services(db)
+    return job_svc.list_versions(user, jid, request_id=request.state.request_id)
+
+
+# -----------------------------------------------------------------------------
+# CV Upload (extract), Listing, Deletion/Revocation, and Job Status (FR-03/04/10/12)
+# -----------------------------------------------------------------------------
+
+
+@app.post("/cvs", status_code=202)
+async def upload_cv(
+    request: Request,
+    file: UploadFile = File(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, cv_svc, _, _ = _build_services(db)
+    content = await file.read(2 * 1024 * 1024 + 1)
+    return cv_svc.upload_cv(
+        user,
+        filename=file.filename or "",
+        content=content,
+        request_id=request.state.request_id,
+    )
+
+
+@app.get("/cvs")
+def list_cvs(
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, cv_svc, _, _ = _build_services(db)
+    return cv_svc.list_cvs(user, request_id=request.state.request_id)
+
+
+@app.delete("/cvs/{cv_id}")
+def delete_cv(
+    cv_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, cv_svc, _, _ = _build_services(db)
+    return cv_svc.delete_cv(user, cv_id, request_id=request.state.request_id)
+
+
+@app.get("/processing-jobs/{job_id}")
+def get_processing_job(
+    job_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, cv_svc, _, _ = _build_services(db)
+    return cv_svc.get_processing_job(user, job_id, request_id=request.state.request_id)
+
+
+# -----------------------------------------------------------------------------
+# Applications, Review State Machine, PII Views & Matching Reports
+# -----------------------------------------------------------------------------
+
+
+@app.post("/applications")
+def apply(
+    data: ApplyInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.apply(
+        user,
+        job_id=data.job_id,
+        cv_id=data.cv_id,
+        request_id=request.state.request_id,
+    )
+
+
+@app.post("/applications/{application_id}/withdraw")
+def withdraw_application(
+    application_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.withdraw_application(user, application_id, request_id=request.state.request_id)
+
+
+@app.get("/applications")
+def applications(user: User = Depends(current_user), db: Session = Depends(db_session)):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.list_applications(user)
+
+
+@app.patch("/applications/{application_id}")
+def update_status(
+    application_id: int,
+    data: StatusInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.update_status(
+        user,
+        application_id,
+        status=data.status,
+        note=data.note,
+        request_id=request.state.request_id,
+    )
+
+
+@app.get("/applications/{aid}/history")
+def review_history(
+    aid: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.review_history(user, aid, request_id=request.state.request_id)
 
 
 @app.get("/applications/{aid}/candidate")
@@ -764,55 +564,465 @@ def view_candidate(
     user: User = Depends(current_user),
     db: Session = Depends(db_session),
 ):
-    application, _, _ = authorized_application(db, user, aid, request_id=request.state.request_id)
-    person = db.get(User, application.candidate_id)
-    audit(
-        db,
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.view_candidate(user, aid, reveal=reveal, request_id=request.state.request_id)
+
+
+@app.get("/applications/{aid}/file")
+def download(
+    aid: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    file_path, filename = review_svc.resolve_download(user, aid, request_id=request.state.request_id)
+    if not file_storage.exists(file_path):
+        raise HTTPException(404, "CV file unavailable")
+    return FileResponse(file_path, filename=filename)
+
+
+@app.post("/applications/{application_id}/reports")
+def analyze_cv(
+    application_id: int,
+    data: QuestionInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, _, matching_svc = _build_services(db)
+    return matching_svc.analyze_application(
         user,
-        f"view profile ({'full' if reveal else 'masked'}) for application {aid}",
-        resource_ref=f"app:{aid}",
+        application_id,
+        question=data.question,
         request_id=request.state.request_id,
     )
-    db.commit()
-    return {
-        "name": person.name,
-        "email": person.email if reveal else PIIRedactor.mask_email(person.email),
-        "phone": person.phone if reveal else PIIRedactor.mask_phone(person.phone),
-        "profile_summary": person.profile_summary,
-        "masked": not reveal,
-    }
 
 
-@app.get("/me")
-def me(user: User = Depends(current_user)):
-    return {
-        "id": user.id,
-        "name": user.name,
-        "email": user.email,
-        "role": user.role,
-        "phone_masked": PIIRedactor.mask_phone(user.phone),
-        "profile_summary": user.profile_summary,
-    }
+@app.get("/applications/{application_id}/reports")
+def list_reports(
+    application_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, _, matching_svc = _build_services(db)
+    return matching_svc.list_reports(user, application_id, request_id=request.state.request_id)
+
+
+@app.delete("/reports/{report_id}")
+def remove_report(
+    report_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, _, matching_svc = _build_services(db)
+    return matching_svc.delete_report(user, report_id, request_id=request.state.request_id)
+
+
+# -----------------------------------------------------------------------------
+# Admin & Operational Monitoring Endpoints (FR-14)
+# -----------------------------------------------------------------------------
+
+
+@app.get("/admin")
+def admin(request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
+    auth = _auth_service(_repo(db))
+    return auth.admin_overview(user, request_id=request.state.request_id)
+
+
+@app.put("/admin/users/{uid}")
+def toggle(
+    uid: int,
+    active: bool,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    auth = _auth_service(_repo(db))
+    return auth.toggle_user_active(user, uid, active, request_id=request.state.request_id)
+
+
+@app.put("/admin/users/{uid}/organization/{org_id}")
+def assign_organization(
+    uid: int,
+    org_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    auth = _auth_service(_repo(db))
+    return auth.assign_organization(user, uid, org_id, request_id=request.state.request_id)
+
+
+@app.post("/admin/tasks/{tid}/retry")
+def retry(
+    tid: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    auth = _auth_service(_repo(db))
+    return auth.retry_failed_task(user, tid, request_id=request.state.request_id)
 
 
 @app.get("/admin/services")
 def service_status(request: Request, user: User = Depends(current_user), db: Session = Depends(db_session)):
-    require(user, "admin", db=db, request_id=request.state.request_id)
+    repo = _repo(db)
+    auth = _auth_service(repo)
+    auth.require_role(user, "admin", request_id=request.state.request_id)
     try:
-        ai = httpx.get(RAG + "/health", timeout=2).json()
+        ai = httpx.get(RAG + "/health", timeout=2.0).json()
+        if "circuit_breakers" not in ai:
+            ai["circuit_breakers"] = {}
     except (httpx.HTTPError, ValueError):
-        ai = {"status": "unavailable", "vectors": "unknown", "cache": "unknown"}
+        ai = {"status": "unavailable", "vectors": "unknown", "cache": "unknown", "circuit_breakers": {}}
+
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=45)
-    workers = [
-        {"worker_id": w.worker_id, "status": "online" if w.last_seen.replace(tzinfo=timezone.utc) >= cutoff else "stale", "last_seen": w.last_seen}
-        for w in db.scalars(select(WorkerHeartbeat))
-    ]
+    workers = []
+    for w in repo.list_worker_heartbeats():
+        last_seen = w.last_seen
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        workers.append(
+            {
+                "worker_id": w.worker_id,
+                "status": "online" if last_seen >= cutoff else "stale",
+                "last_seen": w.last_seen,
+            }
+        )
+
+    counts = repo.count_processing_jobs_by_status()
+    outbox_pending = repo.count_pending_outbox_events()
+    queue_provider = "rabbitmq" if os.getenv("RABBITMQ_URL", "").strip() else "outbox_polling"
     return {
         "api": "available",
         "database": "available",
         "rag": ai,
+        "queue": {
+            "provider": queue_provider,
+            "status": "available",
+            "outbox_pending": outbox_pending,
+            "dlq_depth": 0,
+        },
         "workers": workers,
-        "queued": db.query(Task).filter_by(state="queued").count(),
-        "failed": db.query(Task).filter_by(state="failed").count(),
-        "done": db.query(Task).filter_by(state="done").count(),
+        "queued": counts.queued,
+        "running": counts.running,
+        "failed": counts.failed,
+        "done": counts.succeeded + counts.done,
     }
+
+
+# -----------------------------------------------------------------------------
+# C18 Restricted Internal Backend API (for Outbox Relay & Async Worker)
+# -----------------------------------------------------------------------------
+
+
+@app.post("/internal/outbox/claim", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_outbox_claim(
+    body: OutboxClaimInput = Body(default_factory=OutboxClaimInput),
+    db: Session = Depends(db_session),
+):
+    repo = _repo(db)
+    events = repo.claim_pending_outbox_events(limit=body.limit)
+    result = [
+        {
+            "id": e.id,
+            "job_id": e.job_id,
+            "event_type": e.event_type,
+            "payload": e.payload,
+            "attempts": e.attempts,
+        }
+        for e in events
+    ]
+    repo.commit()
+    return result
+
+
+@app.post("/internal/outbox/{event_id}/published", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_outbox_published(event_id: int, db: Session = Depends(db_session)):
+    repo = _repo(db)
+    if not repo.mark_outbox_published(event_id):
+        raise HTTPException(404, "Outbox event not found")
+    repo.commit()
+    return {"published": True}
+
+
+@app.post("/internal/outbox/{event_id}/failed", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_outbox_failed(
+    event_id: int,
+    body: OutboxFailInput = Body(default_factory=OutboxFailInput),
+    db: Session = Depends(db_session),
+):
+    repo = _repo(db)
+    if not repo.mark_outbox_failed(event_id, retry_delay_seconds=body.retry_delay_seconds):
+        raise HTTPException(404, "Outbox event not found")
+    repo.commit()
+    return {"requeued": True}
+
+
+@app.post("/internal/jobs/claim", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_jobs_claim(
+    body: JobClaimInput = Body(default_factory=JobClaimInput),
+    db: Session = Depends(db_session),
+):
+    repo = _repo(db)
+    job = repo.claim_processing_job(job_id=body.job_id, lease_seconds=body.lease_seconds)
+    if job is None:
+        repo.commit()
+        return {"job": None}
+
+    cv = repo.get_cv(job.cv_id)
+    cv_ver = (
+        repo.get_cv_version(job.cv_version_id)
+        if job.cv_version_id is not None
+        else repo.get_latest_cv_version(job.cv_id)
+    )
+    app_row = repo.get_application(job.application_id) if job.application_id is not None else None
+    tenant_id: int | None = None
+    if app_row is not None:
+        tenant_id = app_row.org_id
+        if tenant_id is None:
+            job_row = repo.get_job(app_row.job_id)
+            if job_row is not None:
+                tenant_id = job_row.org_id or repo.get_primary_org_id(job_row.owner_id)
+
+    object_key = cv_ver.object_key if cv_ver is not None else (cv.path if cv is not None else "")
+    filename = cv.filename if cv is not None else Path(object_key).name
+    suffix = Path(filename or object_key).suffix.lower()
+    lease_until_iso = job.lease_until.isoformat() if job.lease_until is not None else None
+    repo.commit()
+
+    return {
+        "job": {
+            "id": job.id,
+            "cv_id": job.cv_id,
+            "cv_version_id": job.cv_version_id or (cv_ver.id if cv_ver is not None else None),
+            "application_id": job.application_id,
+            "kind": job.kind,
+            "status": job.state,
+            "access_epoch": job.access_epoch,
+            "attempts": job.attempts,
+            "lease_token": job.lease_token,
+            "lease_until": lease_until_iso,
+            "tenant_id": tenant_id,
+            "object_key": object_key,
+            "filename": filename,
+            "suffix": suffix,
+        }
+    }
+
+
+@app.post("/internal/jobs/{job_id}/lease", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_jobs_renew_lease(
+    job_id: int,
+    body: JobLeaseInput,
+    db: Session = Depends(db_session),
+):
+    repo = _repo(db)
+    if not repo.renew_job_lease(job_id, body.lease_token, lease_seconds=body.lease_seconds):
+        raise HTTPException(409, "Stale or invalid job lease")
+    repo.commit()
+    return {"renewed": True}
+
+
+@app.post("/internal/jobs/{job_id}/complete", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_jobs_complete(
+    job_id: int,
+    body: JobCompleteInput,
+    db: Session = Depends(db_session),
+):
+    if body.status not in ("succeeded", "cancelled", "done"):
+        raise HTTPException(422, "Invalid terminal job status")
+    repo = _repo(db)
+    job = repo.get_processing_job(job_id)
+    if not repo.complete_processing_job(job_id, body.lease_token, status=body.status):
+        raise HTTPException(409, "Stale or invalid job lease")
+    if body.extraction_status and job is not None and job.cv_version_id is not None:
+        repo.update_cv_extraction_status(job.cv_version_id, body.extraction_status)
+    repo.commit()
+    return {"completed": True}
+
+
+@app.post("/internal/jobs/{job_id}/fail", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_jobs_fail(
+    job_id: int,
+    body: JobFailInput,
+    db: Session = Depends(db_session),
+):
+    repo = _repo(db)
+    safe_error = PIIRedactor.redact_text(body.error_code)[:120]
+    job = repo.fail_or_requeue_processing_job(
+        job_id,
+        body.lease_token,
+        error_code=safe_error,
+        max_attempts=body.max_attempts,
+        retry_delay_seconds=body.retry_delay_seconds,
+    )
+    if job is None:
+        raise HTTPException(409, "Stale or invalid job lease")
+    if body.extraction_status and job.cv_version_id is not None:
+        repo.update_cv_extraction_status(job.cv_version_id, body.extraction_status)
+    repo.commit()
+    return {"status": job.state, "attempts": job.attempts}
+
+
+@app.get("/internal/cv-versions/{cv_version_id}/file", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_cv_version_file(cv_version_id: int, db: Session = Depends(db_session)):
+    repo = _repo(db)
+    cv_ver = repo.get_cv_version(cv_version_id)
+    if cv_ver is None or not cv_ver.object_key or not file_storage.exists(cv_ver.object_key):
+        raise HTTPException(404, "CV version file not found")
+    cv = repo.get_cv(cv_ver.cv_id)
+    filename = cv.filename if cv is not None else Path(cv_ver.object_key).name
+    return FileResponse(
+        cv_ver.object_key,
+        filename=filename,
+        media_type=cv_ver.mime_type or "application/octet-stream",
+    )
+
+
+@app.get(
+    "/internal/applications/{application_id}/scope",
+    dependencies=[Depends(verify_internal_token)],
+    include_in_schema=False,
+)
+def internal_application_scope(application_id: int, db: Session = Depends(db_session)):
+    repo = _repo(db)
+    app_row = repo.get_application(application_id)
+    if app_row is None:
+        raise HTTPException(404, "Application not found")
+    job_row = repo.get_job(app_row.job_id)
+    cv = repo.get_cv(app_row.cv_id)
+    tenant_id = (
+        app_row.org_id
+        or (job_row.org_id if job_row is not None else None)
+        or (repo.get_primary_org_id(job_row.owner_id) if job_row is not None else None)
+    )
+    cv_version_id = app_row.cv_version_id
+    if cv_version_id is None:
+        latest_cv_ver = repo.get_latest_cv_version(app_row.cv_id)
+        cv_version_id = latest_cv_ver.id if latest_cv_ver is not None else None
+    jd_revision_id = app_row.jd_revision_id or (job_row.active_jd_version_id if job_row is not None else None)
+    access_epoch = app_row.access_epoch or 1
+    revoked = (app_row.revoked_at is not None) or (app_row.status == "withdrawn") or (cv is None or not cv.active)
+
+    secret = _internal_token_value()
+    scope_token = (
+        sign_scope_token(
+            {
+                "tenant_id": tenant_id,
+                "application_id": app_row.id,
+                "cv_id": app_row.cv_id,
+                "cv_version_id": cv_version_id,
+                "jd_revision_id": jd_revision_id,
+                "access_epoch": access_epoch,
+            },
+            secret,
+            ttl_seconds=60,
+        )
+        if secret
+        else ""
+    )
+    return {
+        "application_id": app_row.id,
+        "tenant_id": tenant_id,
+        "cv_id": app_row.cv_id,
+        "cv_version_id": cv_version_id,
+        "jd_revision_id": jd_revision_id,
+        "access_epoch": access_epoch,
+        "revoked": revoked,
+        "status": app_row.status,
+        "scope_token": scope_token,
+    }
+
+
+@app.post("/internal/chunks/register", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_register_chunks(body: RegisterChunksInput, db: Session = Depends(db_session)):
+    repo = _repo(db)
+    app_row = repo.get_application(body.application_id, for_update=True)
+    if app_row is None:
+        raise HTTPException(404, "Application not found")
+    cv = repo.get_cv(app_row.cv_id)
+    if (
+        app_row.revoked_at is not None
+        or app_row.status == "withdrawn"
+        or cv is None
+        or not cv.active
+        or (app_row.access_epoch or 1) != body.access_epoch
+    ):
+        raise HTTPException(409, "Application scope revoked or stale access_epoch")
+
+    doc_kind = body.doc_kind.upper()
+    cv_version_id = body.cv_version_id or app_row.cv_version_id
+    jd_version_id = body.jd_version_id or app_row.jd_revision_id
+    specs = [
+        ChunkRegistrationSpec(
+            ordinal=item.ordinal,
+            content_hash=item.content_hash,
+            chunk_id=item.chunk_id,
+            page_no=item.page_no,
+            paragraph_no=item.paragraph_no,
+        )
+        for item in body.chunks
+    ]
+    try:
+        records = repo.register_evidence_chunks(
+            body.application_id,
+            doc_kind,
+            specs,
+            cv_version_id=cv_version_id if doc_kind == "CV" else None,
+            jd_version_id=jd_version_id if doc_kind == "JD" else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    repo.commit()
+    return {"registered": len(records)}
+
+
+@app.post(
+    "/internal/applications/{application_id}/purge-data",
+    dependencies=[Depends(verify_internal_token)],
+    include_in_schema=False,
+)
+def internal_purge_application_data(application_id: int, db: Session = Depends(db_session)):
+    repo = _repo(db)
+    summary = repo.purge_application_rag_data(application_id)
+    repo.commit()
+    return {
+        "deleted": True,
+        "citations": summary.citations,
+        "criterion_results": summary.criterion_results,
+        "reports": summary.reports,
+        "evidence_chunks": summary.evidence_chunks,
+    }
+
+
+@app.post(
+    "/internal/cv-versions/{cv_version_id}/purge-file",
+    dependencies=[Depends(verify_internal_token)],
+    include_in_schema=False,
+)
+def internal_purge_cv_version_file(cv_version_id: int, db: Session = Depends(db_session)):
+    repo = _repo(db)
+    cv_ver = repo.get_cv_version(cv_version_id)
+    if cv_ver is None:
+        raise HTTPException(404, "CV version not found")
+    active_refs = repo.count_active_references_for_cv_version(cv_version_id)
+    deleted_file = False
+    if active_refs == 0:
+        if cv_ver.object_key:
+            file_storage.delete(cv_ver.object_key)
+        repo.update_cv_extraction_status(cv_version_id, "deleted")
+        deleted_file = True
+        repo.commit()
+    return {"deleted_file": deleted_file, "active_references": active_refs}
+
+
+@app.post("/internal/workers/heartbeat", dependencies=[Depends(verify_internal_token)], include_in_schema=False)
+def internal_worker_heartbeat(body: WorkerHeartbeatInput, db: Session = Depends(db_session)):
+    repo = _repo(db)
+    repo.record_worker_heartbeat(body.worker_id, status=body.status)
+    repo.commit()
+    return {"ok": True}
