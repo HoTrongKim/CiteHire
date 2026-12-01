@@ -2,8 +2,8 @@
 
 **Ngày bàn giao:** 2026-12-01  
 **Repository:** `https://github.com/HoTrongKim/CiteHire.git`  
-**Nhánh làm việc hiện tại:** `feat/g3-architecture-complete` (tách từ `main`)  
-**Trạng thái hạ tầng Cloud:** Đã xóa toàn bộ project & deployment thử nghiệm trên Railway (`citehire`, project ID `74678621-d772-4d38-bcbe-fa369295054b`, `deletedAt` đã kích hoạt, endpoint công khai trả `404`). Không còn dịch vụ chạy tốn credit trên Railway.
+**Nhánh triển khai hiện tại:** `develop`  
+**Trạng thái hạ tầng Cloud:** Đã triển khai trực tuyến trên **Railway** (project `content-adventure`, gói Free 3 dịch vụ: `Postgres`, `rag`, `api` kèm Web SPA tích hợp). Public URL: `https://api-production-2837c2c3.up.railway.app`.
 
 ---
 
@@ -45,23 +45,56 @@ Toàn bộ kiến trúc hệ thống đã được nâng cấp và kiểm chứn
    - `tests/test_architecture_layers.py` + `tests/test_workflow.py` + 10 bộ test QA trong `tests/qa/`.
    - `scripts/eval_ai_quality.py`, `scripts/bench_p01_matching.py`, `scripts/bench_p02_ingestion.py`, `scripts/bench_p03_cache.py`.
 
+7. **Tính năng bổ sung & Tích hợp Triển khai Production (`develop`)**
+   - **Google OAuth 2.0 (`google-auth`, `core-backend`, `frontend-ui`)**: `backend/infrastructure/google_oauth.py` (`GoogleOAuthAdapter`, HMAC-SHA256 signed `state` có TTL), các endpoint `GET /api/auth/google/config`, `GET /api/auth/google/url?role=candidate|recruiter`, `POST /api/auth/google/callback`, tự động liên kết tài khoản cùng email đã xác minh hoặc tạo mới Candidate/Recruiter (kèm Organization & Membership), bổ sung `auth_provider`, `google_sub`, `avatar_url`, trang `/login/callback` và nút "Tiếp tục với Google" trên UI.
+   - **xKiro Multi-Model Gateway & Admin Switcher (`ai-config`, `core-backend`, `frontend-ui`)**: `OpenAILLMAdapter` hỗ trợ `OPENAI_BASE_URL=https://api.xkiro.com/v1` (`cohere/command-a`, `cohere/command-a-plus`, `cohere/command-a-vision`, `sensenova/sensenova-6.8-flash-lite`, `cohere/command-a-reasoning`), `EMBED_PROVIDER=local` (768-dim), endpoint chuyển model trực tiếp không cần restart (`PUT /api/admin/ai-model` → `PUT /internal/ai-model`) và dropdown chọn model trong Admin Console.
+   - **Vision OCR Fallback (`ai-config`)**: `OCRDocumentExtractor` giữ mặc định `ENABLE_OCR=false` (`C-05`), khi bật `ENABLE_OCR=true` và thiếu Tesseract sẽ tự fallback sang `VISION_LLM_MODEL` (`cohere/command-a-vision`) cho ảnh `.png/.jpg/.jpeg`.
+   - **CV Multi-Version (`google-auth`, `core-backend`, `frontend-ui`)**: `POST /api/cvs/{cv_id}/versions` và `GET /api/cvs/{cv_id}/versions` cho phép ứng viên tải lên phiên bản CV mới (`v2`, `v3`, ...) và xem lịch sử phiên bản mà **không** làm thay đổi `cv_version_id` đã chốt trên các hồ sơ ứng tuyển trước đó.
+   - **Admin Organizations & RabbitMQ DLQ Inspection**: `POST /api/admin/organizations` tạo tổ chức trực tiếp từ Admin Console; `inspect_rabbitmq_status()` trong `backend/infrastructure/queue_adapter.py` kiểm tra `queue_depth` / `dlq_depth` thực tế qua `pika` (fallback về `outbox_polling` khi không cấu hình `RABBITMQ_URL`).
+   - **Single-Service SPA Hosting (`STATIC_WEB_DIR` + `Dockerfile.railway-app`)**: `_ApiPrefixMiddleware` (strip `/api`), mount `/assets`, catch-all SPA fallback trong `backend/main.py` cùng `Dockerfile.railway-app` và `.dockerignore` giúp đóng gói Frontend + Backend API gọn trong 1 dịch vụ trên Railway Free Tier.
+
 ---
 
 ## 2. Kết quả kiểm thử đã chạy gần nhất trên nhánh này
 
-- `.venv\Scripts\python.exe -m pytest -q tests/`: **32 passed, 1 skipped** (`test_vector_store.py` cần live Qdrant), **0 failed** (19.55s).
-- `.venv\Scripts\python.exe scripts/check_drift.py`: **PASS** (0 drift, 0 secrets).
-- `npm --prefix frontend run build`: **PASS** (Vite build 967ms, 0 lỗi).
+### 2.1. Kiểm thử cục bộ (Local QA Gates)
+- `.venv\Scripts\python.exe -m pytest -v tests/`: **45 passed, 0 failed, 1 skipped** (`test_vector_store.py` skip khi chưa đặt `TEST_VECTOR_URL`; gồm 7 test mới trong `tests/test_google_oauth.py` và 6 test mới trong `tests/test_new_features.py`).
+- `.venv\Scripts\python.exe -m pytest -v tests/test_architecture_layers.py`: **6 passed, 0 failed** (kiểm tra ranh giới AST domain/application & cô lập C18).
+- `.venv\Scripts\python.exe scripts/check_drift.py`: **PASS** (0 drift giữa `ai_manifest.json`, mã nguồn và `.env.example`; 0 secret bị lộ).
+- `node frontend/node_modules/vite/bin/vite.js build frontend`: **PASS** (exit 0, 25 modules, 0 lỗi).
 - `docker compose --env-file .env.example config --quiet`: **PASS** (exit 0).
-- Các script `--mode local` (`eval_ai_quality.py`, `bench_p01`, `bench_p02`, `bench_p03`): đều **PASS** trên harness cục bộ.
+
+### 2.2. Triển khai & Kiểm thử E2E trực tiếp trên Railway (`content-adventure`, nhánh `develop`)
+- **Kiến trúc 3 dịch vụ (Railway Free Tier):**
+  1. `Postgres`: PostgreSQL 16 quản lý bởi Railway.
+  2. `rag`: Dịch vụ AI/RAG cô lập + Async Worker + ChromaDB + InMemory cache (**ZERO `DATABASE_URL`**), kết nối nội bộ tại `redis.railway.internal:8000`, dùng xKiro `cohere/command-a` + `EMBED_PROVIDER=local` (`768-dim`), `ENABLE_OCR=false`.
+  3. `api`: FastAPI REST API + React SPA (`Dockerfile.railway-app`, `STATIC_WEB_DIR=/app/static_web`, Volume `/data/files`), tự động chạy `create_admin.py` và `seed_demo.py` khi khởi động, kết nối `Postgres` và `RAG_URL=http://redis.railway.internal:8000`.
+- **Public URL:** `https://api-production-2837c2c3.up.railway.app`
+- **Tài khoản demo/admin đã seed (email không chứa mật khẩu/secret):**
+  - Admin: `admin@demo.talentbridge.vn`
+  - Recruiter (VietCloud): `hr.vietcloud@demo.talentbridge.vn`
+  - Recruiter (NovaPay): `hr.novapay@demo.talentbridge.vn`
+  - Candidate: `khoi.le@demo.talentbridge.vn`, `ha.pham@demo.talentbridge.vn`
+- **Kết quả Live E2E Smoke Verification (`https://api-production-2837c2c3.up.railway.app`):**
+  - `GET /`, `GET /login/callback`, `GET /api/health`: **200 OK** (trả HTML SPA `#root` và `{"status":"ok"}`).
+  - `GET /api/auth/google/config` & `GET /api/auth/google/url?role=candidate`: **200 OK** (`enabled: true`, URL Google OAuth trỏ đúng về `https://api-production-2837c2c3.up.railway.app/login/callback`).
+  - Admin `GET /api/admin/services`: **200 OK** (`rag.status == "available"`, `llm_model == "cohere/command-a"`, đủ 5 model, `vision_model == "cohere/command-a-vision"`, 1 worker `online`, `done: 8`).
+  - Admin `PUT /api/admin/ai-model`: **200 / 422 / 200** (chuyển sang `cohere/command-a-plus`, từ chối model ngoài allowlist với `422`, khôi phục `cohere/command-a`).
+  - Admin `POST /api/admin/organizations`: **200 OK** (tạo tổ chức mới thành công).
+  - Recruiter `POST /api/applications/1/reports`: **200 OK** (`model_version: "openai:cohere/command-a"`, 5/5 tiêu chí có trích dẫn xác minh nguyên văn từ xKiro).
+  - Candidate `POST /api/cvs/2/versions` & `GET /api/cvs/2/versions`: **202 / 200 OK** (tạo phiên bản `v2`, tổng 2 phiên bản, giữ nguyên `cv_version_id=1` đã chốt trên application #1).
+
+> **Hành động bắt buộc trên Google Cloud Console (Authorized Redirect URI):**  
+> Để nút đăng nhập Google hoạt động cho người dùng cuối trên bản deploy Railway, hãy thêm chính xác URI sau vào mục **Authorized redirect URIs** của OAuth 2.0 Client trong Google Cloud Console:  
+> `https://api-production-2837c2c3.up.railway.app/login/callback`
 
 ---
 
 ## 3. Các việc cần người tiếp nhận làm tiếp
 
-### Bước 1: Tạo Pull Request & Merge vào `main`
-- Trên GitHub, mở PR từ nhánh `feat/g3-architecture-complete` vào `main`:  
-  `https://github.com/HoTrongKim/CiteHire/pull/new/feat/g3-architecture-complete`
+### Bước 1: Tạo Pull Request & Merge `develop` vào `main`
+- Trên GitHub, mở PR từ nhánh `develop` vào `main`:  
+  `https://github.com/HoTrongKim/CiteHire/pull/new/develop`
 
 ### Bước 2: Chạy nghiệm thu thực tế trên Docker Compose (`--mode live`)
 Trong phiên bàn giao trước, **Docker Desktop daemon trên máy đang tắt** nên chưa chạy được live multi-container test. Người tiếp nhận cần thực hiện trên máy có Docker + API key thật (hoặc Ollama):
