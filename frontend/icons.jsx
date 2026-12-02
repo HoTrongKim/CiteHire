@@ -232,6 +232,20 @@ export const IconChevronDown = (p) => (
   </Svg>
 );
 
+export const IconBell = (p) => (
+  <Svg {...p}>
+    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+    <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+  </Svg>
+);
+
+export const IconSend = (p) => (
+  <Svg {...p}>
+    <line x1="22" y1="2" x2="11" y2="13" />
+    <polygon points="22 2 15 22 11 13 2 9 22 2" />
+  </Svg>
+);
+
 export const IconGoogle = ({ size = 18, className = '' }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className={className}>
     <path

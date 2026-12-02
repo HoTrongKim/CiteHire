@@ -60,6 +60,7 @@ from presentation.schemas import (
     JobLeaseInput,
     LoginInput,
     NormalizeCriteriaInput,
+    NotifyCandidateInput,
     OrganizationCreateInput,
     OutboxClaimInput,
     OutboxFailInput,
@@ -644,6 +645,71 @@ def review_history(
 ):
     _, _, _, review_svc, _ = _build_services(db)
     return review_svc.review_history(user, aid, request_id=request.state.request_id)
+
+
+@app.post("/applications/{application_id}/notify")
+def notify_candidate(
+    application_id: int,
+    data: NotifyCandidateInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.notify_candidate(
+        user,
+        application_id,
+        title=data.title,
+        message=data.message,
+        kind=data.kind,
+        request_id=request.state.request_id,
+    )
+
+
+@app.get("/applications/{application_id}/notifications")
+def list_application_notifications(
+    application_id: int,
+    request: Request,
+    limit: int = 50,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.list_application_notifications(
+        user,
+        application_id,
+        limit=limit,
+        request_id=request.state.request_id,
+    )
+
+
+@app.get("/notifications")
+def list_notifications(
+    limit: int = 50,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.list_notifications(user, limit=limit)
+
+
+@app.post("/notifications/{notification_id}/read")
+def mark_notification_read(
+    notification_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.mark_notification_read(user, notification_id)
+
+
+@app.post("/notifications/read-all")
+def mark_all_notifications_read(
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.mark_all_notifications_read(user)
 
 
 @app.get("/applications/{aid}/candidate")

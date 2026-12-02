@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from database import (
@@ -23,6 +23,7 @@ from database import (
     Job,
     JobScope,
     Membership,
+    Notification,
     Organization,
     OutboxEvent,
     ProcessingJob,
@@ -785,6 +786,143 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
                 .order_by(ReviewEvent.id.asc())
             )
         )
+
+    # -------------------------------------------------------------------------
+    # INotificationRepository (recruitment.notifications)
+    # -------------------------------------------------------------------------
+
+    def create_notification(
+        self,
+        recipient_id: int,
+        *,
+        sender_id: int | None = None,
+        org_id: int | None = None,
+        application_id: int | None = None,
+        job_id: int | None = None,
+        kind: str = "status_update",
+        title: str,
+        message: str = "",
+        status: str | None = None,
+    ) -> Notification:
+        notif = Notification(
+            recipient_id=recipient_id,
+            sender_id=sender_id,
+            org_id=org_id,
+            application_id=application_id,
+            job_id=job_id,
+            kind=kind,
+            title=title[:255],
+            message=message,
+            status=status,
+            is_read=False,
+        )
+        self.db.add(notif)
+        self.db.flush()
+        return notif
+
+    def _notification_query(self):
+        return (
+            select(Notification, Job, Organization, User)
+            .outerjoin(Job, Notification.job_id == Job.id)
+            .outerjoin(Organization, Notification.org_id == Organization.id)
+            .outerjoin(User, Notification.sender_id == User.id)
+        )
+
+    def list_notifications_for_user(
+        self,
+        user_id: int,
+        *,
+        limit: int = 50,
+    ) -> list[tuple[Notification, Job | None, Organization | None, User | None]]:
+        stmt = (
+            self._notification_query()
+            .where(Notification.recipient_id == user_id)
+            .order_by(Notification.id.desc())
+            .limit(limit)
+        )
+        return [(n, j, o, s) for n, j, o, s in self.db.execute(stmt)]
+
+    def list_notifications_for_application(
+        self,
+        application_id: int,
+        *,
+        limit: int = 50,
+    ) -> list[tuple[Notification, Job | None, Organization | None, User | None]]:
+        stmt = (
+            self._notification_query()
+            .where(Notification.application_id == application_id)
+            .order_by(Notification.id.desc())
+            .limit(limit)
+        )
+        return [(n, j, o, s) for n, j, o, s in self.db.execute(stmt)]
+
+    def count_unread_notifications(self, user_id: int) -> int:
+        return int(
+            self.db.scalar(
+                select(func.count(Notification.id)).where(
+                    Notification.recipient_id == user_id,
+                    Notification.is_read == False,
+                )
+            )
+            or 0
+        )
+
+    def count_unread_notifications_by_application(self, user_id: int) -> dict[int, int]:
+        rows = self.db.execute(
+            select(Notification.application_id, func.count(Notification.id))
+            .where(
+                Notification.recipient_id == user_id,
+                Notification.is_read == False,
+                Notification.application_id.is_not(None),
+            )
+            .group_by(Notification.application_id)
+        ).all()
+        return {int(app_id): int(cnt) for app_id, cnt in rows if app_id is not None}
+
+    def mark_notification_read(self, notification_id: int, user_id: int) -> Notification | None:
+        notif = self.db.scalar(
+            select(Notification).where(
+                Notification.id == notification_id,
+                Notification.recipient_id == user_id,
+            )
+        )
+        if notif is None:
+            return None
+        if not notif.is_read:
+            notif.is_read = True
+            notif.read_at = _utcnow()
+            self.db.flush()
+        return notif
+
+    def mark_all_notifications_read(self, user_id: int) -> int:
+        res = self.db.execute(
+            update(Notification)
+            .where(Notification.recipient_id == user_id, Notification.is_read == False)
+            .values(is_read=True, read_at=_utcnow())
+        )
+        self.db.flush()
+        return int(res.rowcount or 0)
+
+    def get_latest_review_notes_by_application(
+        self,
+        application_ids: list[int],
+    ) -> dict[int, tuple[str, datetime]]:
+        if not application_ids:
+            return {}
+        notes: dict[int, tuple[str, datetime]] = {}
+        events = self.db.scalars(
+            select(ReviewEvent)
+            .where(
+                ReviewEvent.application_id.in_(application_ids),
+                ReviewEvent.status != "submitted",
+            )
+            .order_by(ReviewEvent.id.desc())
+        )
+        for ev in events:
+            clean = (ev.note or "").strip()
+            if clean and ev.application_id not in notes:
+                notes[ev.application_id] = (clean, ev.created_at)
+        return notes
 
     # -------------------------------------------------------------------------
     # IRAGProvenanceRepository (evidence_chunks, analysis_reports, criterion_results, citations)

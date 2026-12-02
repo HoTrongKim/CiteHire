@@ -167,6 +167,25 @@ CREATE TABLE recruitment.application_history (
     created_at     timestamptz NOT NULL DEFAULT now()
 );
 
+-- 3.10b. recruitment.notifications
+CREATE TABLE recruitment.notifications (
+    id             uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    recipient_id   uuid        NOT NULL REFERENCES identity.users(id),
+    sender_id      uuid        REFERENCES identity.users(id),
+    org_id         uuid        REFERENCES identity.organizations(id),
+    application_id uuid        REFERENCES recruitment.applications(id),
+    job_id         uuid        REFERENCES recruitment.jobs(id),
+    kind           text        NOT NULL DEFAULT 'status_update' CHECK (kind IN (
+        'status_update', 'hr_message', 'interview_invite'
+    )),
+    title          text        NOT NULL,
+    message        text        NOT NULL DEFAULT '',
+    status         text,
+    is_read        boolean     NOT NULL DEFAULT false,
+    read_at        timestamptz,
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+
 -- =============================================================================
 -- 3. SCHEMA: rag (§§3.11–3.14)
 -- =============================================================================
@@ -329,6 +348,12 @@ CREATE INDEX idx_applications_cv_version
 
 CREATE INDEX idx_application_history_app_created
     ON recruitment.application_history (application_id, created_at);
+
+CREATE INDEX idx_notifications_recipient_read_created
+    ON recruitment.notifications (recipient_id, is_read, created_at DESC);
+
+CREATE INDEX idx_notifications_application
+    ON recruitment.notifications (application_id);
 
 -- Report history and evidence lookup
 CREATE INDEX idx_analysis_reports_app_created

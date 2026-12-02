@@ -248,6 +248,28 @@ class ReviewEvent(Base):
 ApplicationHistory = ReviewEvent
 
 
+class Notification(Base):
+    __tablename__ = "notifications"
+    __table_args__ = (
+        Index("ix_notifications_recipient_read_created", "recipient_id", "is_read", "created_at"),
+        Index("ix_notifications_application_id", "application_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    recipient_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    sender_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, default=None)
+    org_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), nullable=True, default=None)
+    application_id: Mapped[int | None] = mapped_column(ForeignKey("applications.id"), nullable=True, default=None)
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True, default=None)
+    kind: Mapped[str] = mapped_column(String(40), default="status_update")
+    title: Mapped[str] = mapped_column(String(255))
+    message: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str | None] = mapped_column(String(30), nullable=True, default=None)
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
 # =============================================================================
 # 3. RAG provenance models (evidence_chunks, analysis_reports/reports,
 #    criterion_results, citations)
@@ -614,6 +636,16 @@ def migrate_legacy_data() -> None:
         _ensure_column(conn, "applications", "revoked_at", "TIMESTAMP")
         _ensure_column(conn, "applications", "created_at", "TIMESTAMP")
         _ensure_column(conn, "applications", "updated_at", "TIMESTAMP")
+
+        _ensure_column(conn, "notifications", "sender_id", "INTEGER")
+        _ensure_column(conn, "notifications", "org_id", "INTEGER")
+        _ensure_column(conn, "notifications", "application_id", "INTEGER")
+        _ensure_column(conn, "notifications", "job_id", "INTEGER")
+        _ensure_column(conn, "notifications", "kind", "VARCHAR(40) DEFAULT 'status_update'")
+        _ensure_column(conn, "notifications", "status", "VARCHAR(30)")
+        _ensure_column(conn, "notifications", "is_read", "BOOLEAN DEFAULT FALSE")
+        _ensure_column(conn, "notifications", "read_at", "TIMESTAMP")
+        _ensure_column(conn, "notifications", "created_at", "TIMESTAMP")
 
         # rag & ops
         _ensure_column(conn, "reports", "requested_by", "INTEGER")

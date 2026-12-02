@@ -646,6 +646,117 @@ class NewFeaturesTest(unittest.TestCase):
             finally:
                 legacy_engine.dispose()
 
+    def test_hr_status_update_and_direct_notify_delivered_to_candidate_with_acl(self) -> None:
+        uid = uuid4().hex[:8]
+        hr_a_hdrs = _register_and_auth(self.client, f"hr-notif-a-{uid}@example.com", "HR Notif A", "recruiter")
+        hr_b_hdrs = _register_and_auth(self.client, f"hr-notif-b-{uid}@example.com", "HR Notif B", "recruiter")
+        cand_a_hdrs = _register_and_auth(self.client, f"cand-notif-a-{uid}@example.com", "Cand Notif A", "candidate")
+        cand_b_hdrs = _register_and_auth(self.client, f"cand-notif-b-{uid}@example.com", "Cand Notif B", "candidate")
+
+        job_id = self.client.post(
+            "/jobs",
+            headers=hr_a_hdrs,
+            json={"title": f"Senior Python {uid}", "description": "Python\nFastAPI"},
+        ).json()["id"]
+        cv_id = self.client.post(
+            "/cvs",
+            headers=cand_a_hdrs,
+            files={"file": ("notif_cv.docx", _make_docx_bytes("Experienced Python FastAPI developer."))},
+        ).json()["id"]
+        app_id = self.client.post("/applications", headers=cand_a_hdrs, json={"job_id": job_id, "cv_id": cv_id}).json()["id"]
+
+        # 1. PATCH /applications/{id} auto-creates a status_update notification for the candidate
+        patch_resp = self.client.patch(
+            f"/applications/{app_id}",
+            headers=hr_a_hdrs,
+            json={"status": "shortlisted", "note": "Hồ sơ rất phù hợp, mời bạn sang vòng phỏng vấn."},
+        )
+        self.assertEqual(patch_resp.status_code, 200, patch_resp.text)
+
+        cand_notifs_1 = self.client.get("/notifications", headers=cand_a_hdrs).json()
+        self.assertEqual(cand_notifs_1["unread_count"], 1)
+        self.assertEqual(len(cand_notifs_1["items"]), 1)
+        self.assertEqual(cand_notifs_1["items"][0]["kind"], "status_update")
+        self.assertEqual(cand_notifs_1["items"][0]["status"], "shortlisted")
+        self.assertIn("vòng phỏng vấn", cand_notifs_1["items"][0]["message"])
+
+        cand_apps = [a for a in self.client.get("/applications", headers=cand_a_hdrs).json() if a["id"] == app_id]
+        self.assertEqual(len(cand_apps), 1)
+        self.assertEqual(cand_apps[0]["unread_notifications"], 1)
+        self.assertIn("vòng phỏng vấn", cand_apps[0]["latest_note"])
+
+        # 2. Direct HR notification (interview_invite)
+        direct_resp = self.client.post(
+            f"/applications/{app_id}/notify",
+            headers=hr_a_hdrs,
+            json={
+                "kind": "interview_invite",
+                "title": "Mời phỏng vấn vòng 1 - Thứ 5 14:00",
+                "message": "Mời bạn tham gia phỏng vấn kỹ thuật cùng Tech Lead.",
+            },
+        )
+        self.assertEqual(direct_resp.status_code, 200, direct_resp.text)
+        n2_id = direct_resp.json()["id"]
+
+        # Both HR and Candidate see both notifications for this application
+        app_notifs_hr = self.client.get(f"/applications/{app_id}/notifications", headers=hr_a_hdrs).json()
+        app_notifs_cand = self.client.get(f"/applications/{app_id}/notifications", headers=cand_a_hdrs).json()
+        self.assertEqual(len(app_notifs_hr), 2)
+        self.assertEqual(len(app_notifs_cand), 2)
+        self.assertEqual(self.client.get("/notifications", headers=cand_a_hdrs).json()["unread_count"], 2)
+
+        # 3. ACL & IDOR checks
+        self.assertEqual(
+            self.client.post(
+                f"/applications/{app_id}/notify",
+                headers=hr_b_hdrs,
+                json={"kind": "hr_message", "title": "Cross-org", "message": "Denied"},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"/applications/{app_id}/notifications", headers=hr_b_hdrs).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/applications/{app_id}/notify",
+                headers=cand_a_hdrs,
+                json={"kind": "hr_message", "title": "Self", "message": "Forbidden"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get(f"/applications/{app_id}/notifications", headers=cand_b_hdrs).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(f"/notifications/{n2_id}/read", headers=cand_b_hdrs).status_code,
+            404,
+        )
+
+        # 4. Candidate marks 1 read, then marks all read
+        read_one = self.client.post(f"/notifications/{n2_id}/read", headers=cand_a_hdrs)
+        self.assertEqual(read_one.status_code, 200, read_one.text)
+        self.assertEqual(read_one.json()["unread_count"], 1)
+
+        read_all = self.client.post("/notifications/read-all", headers=cand_a_hdrs)
+        self.assertEqual(read_all.status_code, 200, read_all.text)
+        self.assertEqual(read_all.json()["unread_count"], 0)
+        self.assertEqual(self.client.get("/notifications", headers=cand_a_hdrs).json()["unread_count"], 0)
+
+        # 5. After withdrawal, HR can no longer notify the withdrawn application
+        with patch.object(main.httpx, "post", return_value=httpx.Response(200, request=httpx.Request("POST", "http://rag"))):
+            self.assertEqual(self.client.post(f"/applications/{app_id}/withdraw", headers=cand_a_hdrs).status_code, 200)
+        self.assertEqual(
+            self.client.post(
+                f"/applications/{app_id}/notify",
+                headers=hr_a_hdrs,
+                json={"kind": "hr_message", "title": "After withdraw", "message": "Should 404"},
+            ).status_code,
+            404,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

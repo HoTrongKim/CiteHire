@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   IconActivity,
   IconAlert,
+  IconBell,
   IconBuilding,
   IconCheck,
   IconClock,
@@ -13,6 +14,7 @@ import {
   IconLock,
   IconPlus,
   IconRefresh,
+  IconSend,
   IconServer,
   IconShield,
   IconSparkles,
@@ -133,6 +135,17 @@ function normalizeBreakers(raw) {
     return entries;
   }
   return [];
+}
+
+const NOTIFICATION_KIND_META = {
+  interview_invite: { label: 'Mời phỏng vấn', tone: 'ok' },
+  hr_message: { label: 'Thông báo từ HR', tone: 'warn' },
+  status_update: { label: 'Cập nhật trạng thái', tone: 'info' },
+};
+
+export function NotificationKindBadge({ kind }) {
+  const meta = NOTIFICATION_KIND_META[String(kind || '').toLowerCase()] || NOTIFICATION_KIND_META.hr_message;
+  return <span className={`badge badge-${meta.tone}`}>{meta.label}</span>;
 }
 
 export function StatusBadge({ value }) {
@@ -310,22 +323,32 @@ export function ReviewPanel({ api, application, refresh, notify }) {
   const [busy, setBusy] = useState(false);
   const [person, setPerson] = useState(null);
   const [history, setHistory] = useState([]);
+  const [sentNotifications, setSentNotifications] = useState([]);
   const [status, setStatus] = useState(initialStatus);
   const [note, setNote] = useState('');
+  const [notifKind, setNotifKind] = useState('hr_message');
+  const [notifTitle, setNotifTitle] = useState('');
+  const [notifMessage, setNotifMessage] = useState('');
+  const [sendingNotif, setSendingNotif] = useState(false);
   const [degradedInfo, setDegradedInfo] = useState(null);
 
   async function loadAll() {
-    const [repList, histList] = await Promise.all([
+    const [repList, histList, notifList] = await Promise.all([
       api(`/applications/${id}/reports`),
       api(`/applications/${id}/history`),
+      api(`/applications/${id}/notifications`),
     ]);
     setReports(repList);
     setHistory(histList);
+    setSentNotifications(Array.isArray(notifList) ? notifList : []);
   }
 
   useEffect(() => {
     setPerson(null);
     setDegradedInfo(null);
+    setNotifKind('hr_message');
+    setNotifTitle('');
+    setNotifMessage('');
     setStatus(G3_REVIEW_STATUSES.includes(application.status) ? application.status : 'in_review');
     loadAll().catch((e) => notify(e.message));
   }, [id, application.status]);
@@ -365,9 +388,39 @@ export function ReviewPanel({ api, application, refresh, notify }) {
       setNote('');
       await loadAll();
       if (refresh) await refresh();
-      notify('Đã cập nhật trạng thái hồ sơ.');
+      notify('Đã cập nhật trạng thái và gửi thông báo tới ứng viên.');
     } catch (e) {
       notify(e.message);
+    }
+  }
+
+  function applyNotifTemplate(kind, title, message) {
+    setNotifKind(kind);
+    setNotifTitle(title);
+    setNotifMessage(message);
+  }
+
+  async function sendNotification(e) {
+    e.preventDefault();
+    if (!notifTitle.trim() || !notifMessage.trim() || sendingNotif) return;
+    setSendingNotif(true);
+    try {
+      await api(`/applications/${id}/notify`, {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: notifKind,
+          title: notifTitle.trim(),
+          message: notifMessage.trim(),
+        }),
+      });
+      setNotifTitle('');
+      setNotifMessage('');
+      await loadAll();
+      notify('Đã gửi thông báo tới ứng viên.');
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setSendingNotif(false);
     }
   }
 
@@ -649,12 +702,136 @@ export function ReviewPanel({ api, application, refresh, notify }) {
             placeholder="Ví dụ: Phù hợp kỹ năng Python, hẹn phỏng vấn thứ 5"
           />
         </div>
-        <div style={{ gridColumn: '1 / -1' }}>
+        <div style={{ gridColumn: '1 / -1' }} className="row-actions">
           <button type="submit" className="btn btn-primary btn-sm">
             Lưu quyết định
           </button>
+          <span className="field-hint">Hệ thống tự động gửi thông báo trạng thái & ghi chú này đến ứng viên.</span>
         </div>
       </form>
+
+      {!application.revoked && application.status !== 'withdrawn' && (
+        <>
+          <div className="divider" />
+          <div className="row-actions" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+            <h3 style={{ margin: 0, fontSize: 16, display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <IconBell size={17} /> Gửi thông báo trực tiếp cho ứng viên
+            </h3>
+          </div>
+          <div className="quick-templates">
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={() =>
+                applyNotifTemplate(
+                  'interview_invite',
+                  `Mời phỏng vấn vị trí ${application.job}`,
+                  'Chào bạn, bộ phận Tuyển dụng trân trọng mời bạn tham gia buổi phỏng vấn trao đổi chuyên môn. Vui lòng phản hồi khung giờ thuận tiện trong tuần này.'
+                )
+              }
+            >
+              Mẫu: Mời phỏng vấn
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() =>
+                applyNotifTemplate(
+                  'hr_message',
+                  `Trao đổi bổ sung hồ sơ ${application.job}`,
+                  'Chào bạn, nhà tuyển dụng đã xem CV và muốn trao đổi thêm về kinh nghiệm dự án thực tế của bạn.'
+                )
+              }
+            >
+              Mẫu: Yêu cầu bổ sung thông tin
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() =>
+                applyNotifTemplate(
+                  'status_update',
+                  `Thông báo kết quả vòng xét duyệt ${application.job}`,
+                  'Cảm ơn bạn đã quan tâm vị trí tuyển dụng. Bộ phận Nhân sự xin cập nhật kết quả đánh giá hồ sơ của bạn.'
+                )
+              }
+            >
+              Mẫu: Thông báo kết quả
+            </button>
+          </div>
+          <form onSubmit={sendNotification} className="form-stack">
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor={`notif-kind-${id}`}>Loại thông báo</label>
+                <select
+                  id={`notif-kind-${id}`}
+                  className="select"
+                  value={notifKind}
+                  onChange={(e) => setNotifKind(e.target.value)}
+                >
+                  <option value="hr_message">Tin nhắn từ HR</option>
+                  <option value="interview_invite">Thư mời phỏng vấn</option>
+                  <option value="status_update">Cập nhật kết quả xét duyệt</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor={`notif-title-${id}`}>Tiêu đề thông báo</label>
+                <input
+                  id={`notif-title-${id}`}
+                  className="input"
+                  value={notifTitle}
+                  onChange={(e) => setNotifTitle(e.target.value)}
+                  placeholder="Ví dụ: Mời phỏng vấn vòng 1 - Thứ 5 lúc 14:00"
+                  required
+                />
+              </div>
+            </div>
+            <div className="field">
+              <label htmlFor={`notif-msg-${id}`}>Nội dung gửi ứng viên</label>
+              <textarea
+                id={`notif-msg-${id}`}
+                className="textarea"
+                style={{ minHeight: 80 }}
+                value={notifMessage}
+                onChange={(e) => setNotifMessage(e.target.value)}
+                placeholder="Nhập lịch hẹn phỏng vấn, yêu cầu bổ sung hoặc phản hồi cụ thể cho ứng viên..."
+                required
+              />
+            </div>
+            <div>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={sendingNotif}>
+                <IconSend size={14} />
+                {sendingNotif ? 'Đang gửi…' : 'Gửi thông báo'}
+              </button>
+            </div>
+          </form>
+        </>
+      )}
+
+      {sentNotifications.length > 0 && (
+        <div style={{ marginTop: 16 }}>
+          <strong style={{ fontSize: 13.5 }}>Thông báo đã gửi cho ứng viên ({sentNotifications.length})</strong>
+          <div className="sent-notif-list">
+            {sentNotifications.map((n) => (
+              <div className="sent-notif-item" key={n.id}>
+                <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                  <div className="row-actions" style={{ gap: 6 }}>
+                    <NotificationKindBadge kind={n.kind} />
+                    <strong>{n.title}</strong>
+                  </div>
+                  <div className="row-actions" style={{ gap: 8 }}>
+                    <span className={`badge ${n.is_read ? 'badge-ok' : ''}`}>
+                      {n.is_read ? 'Ứng viên đã xem' : 'Chưa xem'}
+                    </span>
+                    <span className="muted">{new Date(n.created_at).toLocaleString('vi-VN')}</span>
+                  </div>
+                </div>
+                {n.message && <p style={{ margin: '6px 0 0', fontSize: 13.5 }}>{n.message}</p>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {history.length > 0 && (
         <div style={{ marginTop: 16 }}>

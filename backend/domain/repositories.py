@@ -366,6 +366,67 @@ class IApplicationRepository(ABC):
         ...
 
 
+class INotificationRepository(ABC):
+    """Port for HR-to-candidate notifications (recruitment.notifications)."""
+
+    @abstractmethod
+    def create_notification(
+        self,
+        recipient_id: int,
+        *,
+        sender_id: int | None = None,
+        org_id: int | None = None,
+        application_id: int | None = None,
+        job_id: int | None = None,
+        kind: str = "status_update",
+        title: str,
+        message: str = "",
+        status: str | None = None,
+    ) -> Any:
+        ...
+
+    @abstractmethod
+    def list_notifications_for_user(
+        self,
+        user_id: int,
+        *,
+        limit: int = 50,
+    ) -> list[tuple[Any, Any | None, Any | None, Any | None]]:
+        ...
+
+    @abstractmethod
+    def list_notifications_for_application(
+        self,
+        application_id: int,
+        *,
+        limit: int = 50,
+    ) -> list[tuple[Any, Any | None, Any | None, Any | None]]:
+        ...
+
+    @abstractmethod
+    def count_unread_notifications(self, user_id: int) -> int:
+        ...
+
+    @abstractmethod
+    def count_unread_notifications_by_application(self, user_id: int) -> dict[int, int]:
+        ...
+
+    @abstractmethod
+    def mark_notification_read(self, notification_id: int, user_id: int) -> Any | None:
+        ...
+
+    @abstractmethod
+    def mark_all_notifications_read(self, user_id: int) -> int:
+        ...
+
+    @abstractmethod
+    def get_latest_review_notes_by_application(
+        self,
+        application_ids: list[int],
+    ) -> dict[int, tuple[str, Any]]:
+        ...
+
+
 class IRAGProvenanceRepository(ABC):
     """Port for rag.evidence_chunks, rag.analysis_reports, rag.criterion_results, rag.citations."""
 
@@ -582,6 +643,7 @@ class IRepositoryUnitOfWork(
     IJobRepository,
     ICVRepository,
     IApplicationRepository,
+    INotificationRepository,
     IRAGProvenanceRepository,
     IOpsRepository,
     ABC,

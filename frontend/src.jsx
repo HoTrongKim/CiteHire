@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   IconActivity,
+  IconBell,
   IconBriefcase,
   IconCheck,
   IconChevronDown,
@@ -26,6 +27,7 @@ import {
   CriteriaEditor,
   JOB_STATUS_OPTIONS,
   ManageJob,
+  NotificationKindBadge,
   ReviewPanel,
   StatusBadge,
   sanitizeCriteria,
@@ -419,12 +421,16 @@ function App() {
   const [uploadingBatch, setUploadingBatch] = useState(false);
   const [uploadBatch, setUploadBatch] = useState(null);
   const [jobDetails, setJobDetails] = useState({});
+  const [notifications, setNotifications] = useState([]);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [notifFilter, setNotifFilter] = useState('all');
   const [googleConfig, setGoogleConfig] = useState({ enabled: false, client_id: null });
   const [authRole, setAuthRole] = useState('candidate');
   const [googleRedirecting, setGoogleRedirecting] = useState(false);
   const [oauthCallbackLoading, setOauthCallbackLoading] = useState(() => window.location.pathname === '/login/callback');
   const cvInputRef = useRef(null);
   const oauthHandledRef = useRef(false);
+  const prevUnreadRef = useRef(null);
 
   function notify(msg) {
     setToast(msg);
@@ -465,12 +471,23 @@ function App() {
           if (apps.length && !apps.some((a) => a.id === selectedAppId)) {
             setSelectedAppId(apps[0].id);
           }
-          if (session.role === 'candidate') setCvs(await api('/cvs'));
+          if (session.role === 'candidate') {
+            const [cvRows, notifPayload] = await Promise.all([api('/cvs'), api('/notifications')]);
+            setCvs(cvRows);
+            const items = Array.isArray(notifPayload?.items) ? notifPayload.items : [];
+            const unread = Number(notifPayload?.unread_count || 0);
+            setNotifications(items);
+            setUnreadNotifications(unread);
+            prevUnreadRef.current = unread;
+          }
         }
       } else {
         setProfile(null);
         setApplications([]);
         setCvs([]);
+        setNotifications([]);
+        setUnreadNotifications(0);
+        prevUnreadRef.current = null;
         setSelectedAppId(null);
       }
     } catch (error) {
@@ -535,6 +552,59 @@ function App() {
       clearInterval(timer);
     };
   }, [session, hasPendingCvs]);
+
+  // Auto-poll /notifications every 15 seconds for candidate HR updates
+  useEffect(() => {
+    if (session?.role !== 'candidate') return;
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      try {
+        const [notifPayload, apps] = await Promise.all([api('/notifications'), api('/applications')]);
+        if (cancelled) return;
+        const items = Array.isArray(notifPayload?.items) ? notifPayload.items : [];
+        const unread = Number(notifPayload?.unread_count || 0);
+        if (prevUnreadRef.current !== null && unread > prevUnreadRef.current) {
+          notify('Bạn có thông báo mới từ nhà tuyển dụng!');
+        }
+        prevUnreadRef.current = unread;
+        setNotifications(items);
+        setUnreadNotifications(unread);
+        setApplications(apps);
+      } catch {
+        // ignore transient polling failure
+      }
+    }, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [session]);
+
+  async function markNotificationRead(notifId) {
+    try {
+      const res = await api(`/notifications/${notifId}/read`, { method: 'POST' });
+      const nextUnread = Number(res?.unread_count ?? 0);
+      prevUnreadRef.current = nextUnread;
+      setUnreadNotifications(nextUnread);
+      setNotifications((prev) => prev.map((n) => (n.id === notifId ? { ...n, is_read: true } : n)));
+      setApplications(await api('/applications'));
+    } catch (err) {
+      notify(err.message || 'Không thể đánh dấu đã đọc.');
+    }
+  }
+
+  async function markAllNotificationsRead() {
+    try {
+      await api('/notifications/read-all', { method: 'POST' });
+      prevUnreadRef.current = 0;
+      setUnreadNotifications(0);
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+      setApplications((prev) => prev.map((a) => ({ ...a, unread_notifications: 0 })));
+      notify('Đã đánh dấu tất cả thông báo là đã đọc.');
+    } catch (err) {
+      notify(err.message || 'Không thể đánh dấu tất cả đã đọc.');
+    }
+  }
 
   useEffect(() => {
     const syncHash = () => {
@@ -898,6 +968,11 @@ function App() {
                     <span>Đã nộp</span>
                     {applications.length > 0 && <span className="li-tab-badge">{applications.length}</span>}
                   </button>
+                  <button type="button" className={`li-nav-tab ${tab === 'notifications' ? 'active' : ''}`} onClick={() => setTab('notifications')}>
+                    <IconBell size={19} />
+                    <span>Thông báo</span>
+                    {unreadNotifications > 0 && <span className="li-tab-badge li-tab-badge-alert">{unreadNotifications}</span>}
+                  </button>
                   <button type="button" className={`li-nav-tab ${tab === 'profile' ? 'active' : ''}`} onClick={() => setTab('profile')}>
                     {avatarUrl ? (
                       <UserAvatar name={displayName} avatarUrl={avatarUrl} className="avatar-nav" />
@@ -1183,6 +1258,10 @@ function App() {
                     <button type="button" className="profile-stat-row" onClick={() => setTab('applications')}>
                       <span>Hồ sơ đã nộp</span>
                       <strong>{applications.length}</strong>
+                    </button>
+                    <button type="button" className="profile-stat-row" onClick={() => setTab('notifications')}>
+                      <span>Thông báo từ HR</span>
+                      <strong>{unreadNotifications > 0 ? `${unreadNotifications} mới` : notifications.length}</strong>
                     </button>
                   </div>
                   <div className="profile-links">
@@ -1508,6 +1587,17 @@ function App() {
                           </p>
                         </div>
                         <div className="row-actions">
+                          {a.unread_notifications > 0 && (
+                            <button
+                              type="button"
+                              className="badge badge-info"
+                              style={{ cursor: 'pointer' }}
+                              onClick={() => setTab('notifications')}
+                              title="Nhấn để xem thông báo mới từ nhà tuyển dụng"
+                            >
+                              <IconBell size={12} /> {a.unread_notifications} thông báo mới
+                            </button>
+                          )}
                           <StatusBadge value={a.status} />
                           {(a.revoked || a.status === 'withdrawn') && !appliedJobIds.has(a.job_id) && (
                             <button
@@ -1537,12 +1627,122 @@ function App() {
                           )}
                         </div>
                       </div>
+                      {a.latest_note && (
+                        <div className="hr-note-box">
+                          <strong>Phản hồi mới nhất từ HR:</strong> {a.latest_note}
+                        </div>
+                      )}
                       <CandidateHistory api={api} id={a.id} />
                     </article>
                   ))
                 ) : (
                   <div className="empty-state">Bạn chưa ứng tuyển vị trí nào. Hãy quay lại Bảng tin để chọn việc làm phù hợp.</div>
                 )}
+              </>
+            )}
+
+            {/* CANDIDATE: NOTIFICATIONS */}
+            {session?.role === 'candidate' && tab === 'notifications' && (
+              <>
+                <div className="li-card li-card-pad">
+                  <div className="row-actions" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                    <div>
+                      <h2 style={{ margin: 0, fontSize: 19 }}>Thông báo từ Nhà tuyển dụng</h2>
+                      <p className="muted" style={{ margin: '3px 0 0' }}>
+                        Nhận cập nhật trạng thái hồ sơ, lời mời phỏng vấn và phản hồi trực tiếp từ HR.
+                      </p>
+                    </div>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${notifFilter === 'all' ? 'btn-primary' : 'btn-secondary'}`}
+                        onClick={() => setNotifFilter('all')}
+                      >
+                        Tất cả ({notifications.length})
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${notifFilter === 'unread' ? 'btn-primary' : 'btn-secondary'}`}
+                        onClick={() => setNotifFilter('unread')}
+                      >
+                        Chưa đọc ({unreadNotifications})
+                      </button>
+                      {unreadNotifications > 0 && (
+                        <button type="button" className="btn btn-outline btn-sm" onClick={markAllNotificationsRead}>
+                          <IconCheck size={14} /> Đánh dấu tất cả đã đọc
+                        </button>
+                      )}
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={refresh}>
+                        <IconRefresh size={14} /> Làm mới
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {(() => {
+                  const visibleNotifs =
+                    notifFilter === 'unread' ? notifications.filter((n) => !n.is_read) : notifications;
+                  if (!visibleNotifs.length) {
+                    return (
+                      <div className="empty-state">
+                        {notifFilter === 'unread'
+                          ? 'Bạn đã đọc hết tất cả thông báo từ nhà tuyển dụng.'
+                          : 'Chưa có thông báo nào từ nhà tuyển dụng.'}
+                      </div>
+                    );
+                  }
+                  return visibleNotifs.map((n) => (
+                    <article
+                      className={`li-card li-card-pad notif-card ${n.is_read ? '' : 'unread'}`}
+                      key={n.id}
+                    >
+                      <div className="row-actions" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                        <div className="row-actions" style={{ gap: 8 }}>
+                          {!n.is_read && <span className="notif-dot" aria-label="Chưa đọc" />}
+                          <NotificationKindBadge kind={n.kind} />
+                          {n.status && <StatusBadge value={n.status} />}
+                        </div>
+                        <span className="muted">{new Date(n.created_at).toLocaleString('vi-VN')}</span>
+                      </div>
+
+                      <h3 style={{ margin: '8px 0 4px', fontSize: 16, color: 'var(--ink-primary)' }}>{n.title}</h3>
+                      {n.message && <p style={{ margin: '0 0 8px', lineHeight: 1.5 }}>{n.message}</p>}
+
+                      <div className="row-actions" style={{ justifyContent: 'space-between', marginTop: 10 }}>
+                        <span className="muted" style={{ fontSize: 12.5 }}>
+                          {n.job_title ? `Vị trí: ${n.job_title}` : ''}
+                          {n.org_name ? ` · ${n.org_name}` : ''}
+                          {n.sender_name ? ` · Từ: ${n.sender_name}` : ''}
+                        </span>
+                        <div className="row-actions">
+                          {!n.is_read && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => markNotificationRead(n.id)}
+                            >
+                              <IconCheck size={14} /> Đánh dấu đã đọc
+                            </button>
+                          )}
+                          {n.application_id && (
+                            <button
+                              type="button"
+                              className="btn btn-outline btn-sm"
+                              onClick={async () => {
+                                if (!n.is_read) {
+                                  await markNotificationRead(n.id);
+                                }
+                                setTab('applications');
+                              }}
+                            >
+                              Xem hồ sơ đã nộp
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  ));
+                })()}
               </>
             )}
 
