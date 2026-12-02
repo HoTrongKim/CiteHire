@@ -314,6 +314,10 @@ CREATE INDEX idx_jobs_org_status
     ON recruitment.jobs (org_id, status);
 
 -- Authorized lists and purge reference checks
+CREATE UNIQUE INDEX uq_applications_active_job_candidate
+    ON recruitment.applications (job_id, candidate_id)
+    WHERE revoked_at IS NULL AND status <> 'withdrawn';
+
 CREATE INDEX idx_applications_org_status
     ON recruitment.applications (org_id, status);
 

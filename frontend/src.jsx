@@ -61,6 +61,15 @@ function isCvReady(cv) {
 
 function JobFeedCard({ job, session, canManage, cvs, isApplied, onApply, onViewApplications, onOpenAuth, api, refresh, notify }) {
   const [expanded, setExpanded] = useState(false);
+  const [selectedCvId, setSelectedCvId] = useState(() => (cvs.length === 1 ? String(cvs[0].id) : ''));
+
+  useEffect(() => {
+    if (cvs.length === 1) {
+      setSelectedCvId(String(cvs[0].id));
+    } else if (selectedCvId && !cvs.some((cv) => String(cv.id) === selectedCvId)) {
+      setSelectedCvId('');
+    }
+  }, [cvs, selectedCvId]);
 
   // Build ONE clean requirement list (never repeating description + chips twice!)
   const items = useMemo(() => {
@@ -153,7 +162,7 @@ function JobFeedCard({ job, session, canManage, cvs, isApplied, onApply, onViewA
             style={{ width: '100%' }}
             onSubmit={(e) => {
               e.preventDefault();
-              const rawCvId = String(new FormData(e.currentTarget).get('cv_id') || '').trim();
+              const rawCvId = String(selectedCvId || '').trim();
               if (rawCvId) {
                 const cvId = /^\d+$/.test(rawCvId) ? Number(rawCvId) : rawCvId;
                 onApply(job.id, cvId);
@@ -164,12 +173,14 @@ function JobFeedCard({ job, session, canManage, cvs, isApplied, onApply, onViewA
               className="select"
               style={{ flex: 1, minHeight: 36 }}
               name="cv_id"
+              value={selectedCvId}
+              onChange={(e) => setSelectedCvId(e.target.value)}
               aria-label={`Chọn CV để ứng tuyển ${job.title}`}
               required
             >
               <option value="">{cvs.length ? 'Chọn CV của bạn để nộp...' : 'Bạn chưa tải CV lên'}</option>
               {cvs.map((cv) => (
-                <option value={cv.id} key={cv.id}>
+                <option value={String(cv.id)} key={cv.id}>
                   {cv.filename} (v{cv.version_no || 1} · {isCvReady(cv) ? 'Sẵn sàng AI' : 'Đang xử lý'})
                 </option>
               ))}
@@ -1498,6 +1509,15 @@ function App() {
                         </div>
                         <div className="row-actions">
                           <StatusBadge value={a.status} />
+                          {(a.revoked || a.status === 'withdrawn') && !appliedJobIds.has(a.job_id) && (
+                            <button
+                              type="button"
+                              className="btn btn-outline btn-sm"
+                              onClick={() => setTab('feed')}
+                            >
+                              Ứng tuyển lại
+                            </button>
+                          )}
                           {!a.revoked && a.status !== 'withdrawn' && (
                             <button
                               type="button"

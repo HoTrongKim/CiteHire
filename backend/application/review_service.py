@@ -100,7 +100,7 @@ class ReviewService:
         ):
             raise NotFoundError("Job or CV not found")
 
-        if self._repo.get_application_for_job_and_candidate(job.id, user.id) is not None:
+        if self._repo.get_application_for_job_and_candidate(job.id, user.id, active_only=True) is not None:
             raise ConflictError("Already applied")
 
         pinned_jd_rev_id = job.active_jd_version_id

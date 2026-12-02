@@ -550,11 +550,21 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             ver.extraction_status = "deleted"
         apps = list(self.db.scalars(select(Application).where(Application.cv_id == cv.id)))
         for app in apps:
+            was_active = app.revoked_at is None and app.status != "withdrawn"
             app.access_epoch = (app.access_epoch or 1) + 1
             app.revoked_at = now
             app.updated_at = now
             if app.status != "withdrawn":
                 app.status = "withdrawn"
+            if was_active:
+                self.db.add(
+                    ReviewEvent(
+                        application_id=app.id,
+                        actor_id=cv.owner_id,
+                        status="withdrawn",
+                        note="Ứng viên xóa CV & thu hồi quyền truy cập",
+                    )
+                )
         self.db.flush()
         return cv, apps
 
@@ -596,13 +606,23 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             stmt = stmt.with_for_update()
         return self.db.scalar(stmt)
 
-    def get_application_for_job_and_candidate(self, job_id: int, candidate_id: int) -> Application | None:
-        return self.db.scalar(
-            select(Application).where(
-                Application.job_id == job_id,
-                Application.candidate_id == candidate_id,
-            )
+    def get_application_for_job_and_candidate(
+        self,
+        job_id: int,
+        candidate_id: int,
+        *,
+        active_only: bool = True,
+    ) -> Application | None:
+        stmt = select(Application).where(
+            Application.job_id == job_id,
+            Application.candidate_id == candidate_id,
         )
+        if active_only:
+            stmt = stmt.where(
+                Application.revoked_at.is_(None),
+                Application.status != "withdrawn",
+            )
+        return self.db.scalar(stmt.order_by(Application.id.desc()).limit(1))
 
     def get_authorized_application(
         self,
@@ -618,6 +638,7 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             .where(
                 Application.id == application_id,
                 Application.revoked_at.is_(None),
+                Application.status != "withdrawn",
                 CV.active == True,
                 allowed_jobs(self.db, user),
                 Job.active == True,
@@ -648,7 +669,12 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             select(Application, Job, CV)
             .join(Job, Application.job_id == Job.id)
             .join(CV, Application.cv_id == CV.id)
-            .where(allowed_jobs(self.db, user), Application.revoked_at.is_(None))
+            .where(
+                allowed_jobs(self.db, user),
+                Application.revoked_at.is_(None),
+                Application.status != "withdrawn",
+                CV.active == True,
+            )
             .order_by(Application.id.desc())
         )
         return [(a, j, c) for a, j, c in self.db.execute(stmt)]

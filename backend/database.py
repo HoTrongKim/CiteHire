@@ -6,12 +6,15 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Boolean,
+    Column,
     DateTime,
     ForeignKey,
     Index,
     Integer,
     JSON,
+    MetaData,
     String,
+    Table,
     Text,
     UniqueConstraint,
     create_engine,
@@ -201,7 +204,14 @@ class CVVersion(Base):
 class Application(Base):
     __tablename__ = "applications"
     __table_args__ = (
-        UniqueConstraint("job_id", "candidate_id"),
+        Index(
+            "uq_applications_active_job_candidate",
+            "job_id",
+            "candidate_id",
+            unique=True,
+            sqlite_where=text("revoked_at IS NULL AND status != 'withdrawn'"),
+            postgresql_where=text("revoked_at IS NULL AND status != 'withdrawn'"),
+        ),
         Index("ix_applications_org_status", "org_id", "status"),
         Index("ix_applications_cv_version", "cv_version_id"),
     )
@@ -428,6 +438,127 @@ def _ensure_column(conn, table_name: str, col_name: str, sql_def: str) -> None:
         conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {sql_def}"))
 
 
+def _qi(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _migrate_applications_unique_constraint(target_engine) -> None:
+    """Replace unconditional UNIQUE(job_id, candidate_id) with an active-only partial unique index."""
+    insp = inspect(target_engine)
+    if not insp.has_table("applications"):
+        return
+
+    partial_index_sql = (
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_applications_active_job_candidate "
+        "ON applications (job_id, candidate_id) "
+        "WHERE revoked_at IS NULL AND status != 'withdrawn'"
+    )
+    dialect = target_engine.dialect.name
+
+    if dialect == "postgresql":
+        with target_engine.begin() as conn:
+            pg_insp = inspect(conn)
+            for uc in pg_insp.get_unique_constraints("applications"):
+                if set(uc.get("column_names") or []) == {"job_id", "candidate_id"} and uc.get("name"):
+                    conn.execute(text(f"ALTER TABLE applications DROP CONSTRAINT IF EXISTS {_qi(uc['name'])}"))
+            for idx in pg_insp.get_indexes("applications"):
+                if not idx.get("unique") or set(idx.get("column_names") or []) != {"job_id", "candidate_id"}:
+                    continue
+                idx_name = idx.get("name") or ""
+                if not idx_name or idx_name == "uq_applications_active_job_candidate":
+                    continue
+                dopts = idx.get("dialect_options") or {}
+                if dopts.get("postgresql_where") is not None or dopts.get("where") is not None:
+                    continue
+                conn.execute(text(f"DROP INDEX IF EXISTS {_qi(idx_name)}"))
+            conn.execute(text(partial_index_sql))
+        return
+
+    if dialect == "sqlite":
+        with target_engine.begin() as conn:
+            sq_insp = inspect(conn)
+            for idx in sq_insp.get_indexes("applications"):
+                if not idx.get("unique") or set(idx.get("column_names") or []) != {"job_id", "candidate_id"}:
+                    continue
+                idx_name = idx.get("name") or ""
+                if (
+                    not idx_name
+                    or idx_name == "uq_applications_active_job_candidate"
+                    or idx_name.startswith("sqlite_autoindex_")
+                ):
+                    continue
+                dopts = idx.get("dialect_options") or {}
+                if dopts.get("sqlite_where") is not None or dopts.get("where") is not None:
+                    continue
+                conn.execute(text(f"DROP INDEX IF EXISTS {_qi(idx_name)}"))
+
+        needs_rebuild = any(
+            set(uc.get("column_names") or []) == {"job_id", "candidate_id"}
+            for uc in inspect(target_engine).get_unique_constraints("applications")
+        )
+        if needs_rebuild:
+            with target_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                existing_cols = {c["name"] for c in inspect(conn).get_columns("applications")}
+                conn.execute(text("PRAGMA foreign_keys = OFF"))
+                try:
+                    conn.execute(text("BEGIN IMMEDIATE"))
+                    try:
+                        conn.execute(text("DROP TABLE IF EXISTS _applications_migrated"))
+                        tmp_meta = MetaData()
+                        server_defaults = {
+                            "status": text("'submitted'"),
+                            "access_epoch": text("1"),
+                            "created_at": text("CURRENT_TIMESTAMP"),
+                            "updated_at": text("CURRENT_TIMESTAMP"),
+                        }
+                        cloned_cols = [
+                            Column(
+                                col.name,
+                                col.type,
+                                primary_key=col.primary_key,
+                                nullable=col.nullable,
+                                server_default=server_defaults.get(col.name, col.server_default),
+                                autoincrement=col.autoincrement,
+                            )
+                            for col in Application.__table__.columns
+                        ]
+                        tmp_table = Table("_applications_migrated", tmp_meta, *cloned_cols)
+                        tmp_table.create(conn)
+
+                        common_cols = [c.name for c in Application.__table__.columns if c.name in existing_cols]
+                        cols_sql = ", ".join(_qi(c) for c in common_cols)
+                        select_fallbacks = {
+                            "status": "COALESCE(\"status\", 'submitted')",
+                            "access_epoch": 'COALESCE("access_epoch", 1)',
+                            "created_at": 'COALESCE("created_at", CURRENT_TIMESTAMP)',
+                            "updated_at": 'COALESCE("updated_at", CURRENT_TIMESTAMP)',
+                        }
+                        select_sql = ", ".join(select_fallbacks.get(c, _qi(c)) for c in common_cols)
+                        conn.execute(
+                            text(f"INSERT INTO _applications_migrated ({cols_sql}) SELECT {select_sql} FROM applications")
+                        )
+                        conn.execute(text("DROP TABLE applications"))
+                        conn.execute(text("ALTER TABLE _applications_migrated RENAME TO applications"))
+                        for idx_stmt in (
+                            "CREATE INDEX IF NOT EXISTS ix_applications_org_id ON applications (org_id)",
+                            "CREATE INDEX IF NOT EXISTS ix_applications_job_id ON applications (job_id)",
+                            "CREATE INDEX IF NOT EXISTS ix_applications_cv_id ON applications (cv_id)",
+                            "CREATE INDEX IF NOT EXISTS ix_applications_candidate_id ON applications (candidate_id)",
+                            "CREATE INDEX IF NOT EXISTS ix_applications_org_status ON applications (org_id, status)",
+                            "CREATE INDEX IF NOT EXISTS ix_applications_cv_version ON applications (cv_version_id)",
+                        ):
+                            conn.execute(text(idx_stmt))
+                        conn.execute(text("COMMIT"))
+                    except Exception:
+                        conn.execute(text("ROLLBACK"))
+                        raise
+                finally:
+                    conn.execute(text("PRAGMA foreign_keys = ON"))
+
+        with target_engine.begin() as conn:
+            conn.execute(text(partial_index_sql))
+
+
 def migrate_legacy_data() -> None:
     """Safely upgrade existing tables and backfill G3 v2.1 relational metadata idempotently."""
     from sqlalchemy.orm import Session
@@ -509,6 +640,8 @@ def migrate_legacy_data() -> None:
         _ensure_column(conn, "audit", "outcome", "VARCHAR(20) DEFAULT 'allowed'")
         _ensure_column(conn, "audit", "resource_ref", "VARCHAR(120)")
         _ensure_column(conn, "audit", "request_id", "VARCHAR(64)")
+
+    _migrate_applications_unique_constraint(engine)
 
     with Session(engine) as db, db.begin():
         # 1. Normalize user & org statuses

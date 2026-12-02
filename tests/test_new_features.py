@@ -26,12 +26,14 @@ sys.path.insert(0, str(REPO_ROOT / "backend"))
 from docx import Document
 from fastapi.testclient import TestClient
 import httpx
-from sqlalchemy import select
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import database
 import main
 import rag
+import worker
 from infrastructure.llm_adapters import OpenAILLMAdapter
 from infrastructure.repositories import SQLAlchemyRepositoryAdapter
 
@@ -359,6 +361,290 @@ class NewFeaturesTest(unittest.TestCase):
                 0,
                 f"SPA static hosting check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
+
+    def test_withdraw_then_reapply_with_new_cv_delivers_to_recruiter(self) -> None:
+        uid = uuid4().hex[:8]
+        hr_hdrs = _register_and_auth(self.client, f"hr-reapply-{uid}@example.com", "HR Reapply", "recruiter")
+        cand_hdrs = _register_and_auth(self.client, f"cand-reapply-{uid}@example.com", "Cand Reapply", "candidate")
+
+        job_id = self.client.post(
+            "/jobs",
+            headers=hr_hdrs,
+            json={"title": f"Python Role {uid}", "description": "Python\nFastAPI"},
+        ).json()["id"]
+
+        cv1_resp = self.client.post(
+            "/cvs",
+            headers=cand_hdrs,
+            files={"file": ("cv1.docx", _make_docx_bytes("CV1: Junior Python developer."))},
+        )
+        self.assertEqual(cv1_resp.status_code, 202)
+        cv1_id = cv1_resp.json()["id"]
+        cv1_extract_job = cv1_resp.json()["job_id"]
+
+        ap1 = self.client.post("/applications", headers=cand_hdrs, json={"job_id": job_id, "cv_id": cv1_id})
+        self.assertEqual(ap1.status_code, 200, ap1.text)
+        app1_id = ap1.json()["id"]
+        app1_index_job = ap1.json()["job_id"]
+
+        # Duplicate apply while active is rejected with 409
+        dup1 = self.client.post("/applications", headers=cand_hdrs, json={"job_id": job_id, "cv_id": cv1_id})
+        self.assertEqual(dup1.status_code, 409)
+
+        # Withdraw first application
+        with patch.object(main.httpx, "post", return_value=httpx.Response(200, request=httpx.Request("POST", "http://rag"))):
+            wd = self.client.post(f"/applications/{app1_id}/withdraw", headers=cand_hdrs)
+            self.assertEqual(wd.status_code, 200, wd.text)
+
+        self.assertEqual(self.client.get(f"/applications/{app1_id}/candidate", headers=hr_hdrs).status_code, 404)
+        hr_apps_after_wd = self.client.get("/applications", headers=hr_hdrs).json()
+        self.assertFalse(any(a["id"] == app1_id for a in hr_apps_after_wd))
+
+        # Upload a brand new CV2 and re-apply to the exact same job
+        cv2_resp = self.client.post(
+            "/cvs",
+            headers=cand_hdrs,
+            files={"file": ("cv2.docx", _make_docx_bytes("CV2: Senior Python and FastAPI engineer with 5 years experience."))},
+        )
+        self.assertEqual(cv2_resp.status_code, 202)
+        cv2_id = cv2_resp.json()["id"]
+        cv2_extract_job = cv2_resp.json()["job_id"]
+
+        ap2 = self.client.post("/applications", headers=cand_hdrs, json={"job_id": job_id, "cv_id": cv2_id})
+        self.assertEqual(ap2.status_code, 200, ap2.text)
+        app2_id = ap2.json()["id"]
+        app2_index_job = ap2.json()["job_id"]
+        self.assertNotEqual(app2_id, app1_id)
+
+        # Duplicate apply while app2 is active is rejected with 409
+        dup2 = self.client.post("/applications", headers=cand_hdrs, json={"job_id": job_id, "cv_id": cv2_id})
+        self.assertEqual(dup2.status_code, 409)
+
+        # Recruiter sees app2 (CV2) and never sees app1
+        hr_apps = self.client.get("/applications", headers=hr_hdrs).json()
+        matching_job_apps = [a for a in hr_apps if a["job_id"] == job_id]
+        self.assertEqual([a["id"] for a in matching_job_apps], [app2_id])
+        self.assertEqual(matching_job_apps[0]["cv"], "cv2.docx")
+
+        self.assertEqual(self.client.get(f"/applications/{app2_id}/candidate", headers=hr_hdrs).status_code, 200)
+        self.assertEqual(self.client.get(f"/applications/{app2_id}/file", headers=hr_hdrs).status_code, 200)
+        self.assertEqual(
+            self.client.patch(
+                f"/applications/{app2_id}",
+                headers=hr_hdrs,
+                json={"status": "in_review", "note": "Reviewed CV2"},
+            ).status_code,
+            200,
+        )
+
+        # Process extract + index jobs through worker via C18 Internal Backend API
+        class _NoTimeoutAPIClient:
+            def get(self, url, **kwargs):
+                kwargs.pop("timeout", None)
+                return self.test_client.get(url, **kwargs)
+
+            def post(self, url, **kwargs):
+                kwargs.pop("timeout", None)
+                return self.test_client.post(url, **kwargs)
+
+            def __init__(self, test_client: TestClient) -> None:
+                self.test_client = test_client
+
+        class _StubRAGClient:
+            def put(self, url, **kwargs):
+                return httpx.Response(200, request=httpx.Request("PUT", url), json={"indexed": True, "chunks": 1})
+
+            def delete(self, url, **kwargs):
+                return httpx.Response(200, request=httpx.Request("DELETE", url), json={"deleted": True})
+
+            def post(self, url, **kwargs):
+                return httpx.Response(200, request=httpx.Request("POST", url), json={"invalidated": 1})
+
+        api_bridge = _NoTimeoutAPIClient(self.client)
+        stub_rag = _StubRAGClient()
+        self.assertTrue(worker.process_one(job_id=cv1_extract_job, api_client=api_bridge, rag_client=stub_rag))
+        self.assertTrue(worker.process_one(job_id=app1_index_job, api_client=api_bridge, rag_client=stub_rag))
+        self.assertTrue(worker.process_one(job_id=cv2_extract_job, api_client=api_bridge, rag_client=stub_rag))
+        self.assertTrue(worker.process_one(job_id=app2_index_job, api_client=api_bridge, rag_client=stub_rag))
+
+        # app1 remains permanently revoked; app2 can run AI report analysis
+        self.assertEqual(self.client.get(f"/applications/{app1_id}/candidate", headers=hr_hdrs).status_code, 404)
+        success_rag = httpx.Response(200, request=httpx.Request("POST", "http://rag/analysis"), json={"findings": []})
+        with patch.object(main.httpx, "post", return_value=success_rag):
+            rep = self.client.post(f"/applications/{app2_id}/reports", headers=hr_hdrs, json={})
+            self.assertEqual(rep.status_code, 200, rep.text)
+
+    def test_delete_cv_then_reapply_with_new_cv_and_version_cycle(self) -> None:
+        uid = uuid4().hex[:8]
+        hr_hdrs = _register_and_auth(self.client, f"hr-del-{uid}@example.com", "HR Del", "recruiter")
+        cand_hdrs = _register_and_auth(self.client, f"cand-del-{uid}@example.com", "Cand Del", "candidate")
+
+        job_id = self.client.post(
+            "/jobs",
+            headers=hr_hdrs,
+            json={"title": f"Backend Role {uid}", "description": "Python\nPostgreSQL"},
+        ).json()["id"]
+
+        cv1_id = self.client.post(
+            "/cvs",
+            headers=cand_hdrs,
+            files={"file": ("cv1.docx", _make_docx_bytes("CV1 to be deleted."))},
+        ).json()["id"]
+        app1_id = self.client.post("/applications", headers=cand_hdrs, json={"job_id": job_id, "cv_id": cv1_id}).json()["id"]
+
+        # Delete CV1 -> auto-revokes app1
+        with patch.object(main.httpx, "post", return_value=httpx.Response(200, request=httpx.Request("POST", "http://rag"))):
+            del_resp = self.client.delete(f"/cvs/{cv1_id}", headers=cand_hdrs)
+            self.assertEqual(del_resp.status_code, 200, del_resp.text)
+
+        self.assertEqual(self.client.get(f"/applications/{app1_id}/candidate", headers=hr_hdrs).status_code, 404)
+        self.assertEqual([a for a in self.client.get("/applications", headers=hr_hdrs).json() if a["job_id"] == job_id], [])
+        hist1 = self.client.get(f"/applications/{app1_id}/history", headers=cand_hdrs).json()
+        self.assertIn("withdrawn", [h["status"] for h in hist1])
+
+        # Upload CV2 and re-apply to same job
+        cv2_v1 = self.client.post(
+            "/cvs",
+            headers=cand_hdrs,
+            files={"file": ("cv2_v1.docx", _make_docx_bytes("CV2 v1 content."))},
+        ).json()
+        cv2_id = cv2_v1["id"]
+
+        ap2 = self.client.post("/applications", headers=cand_hdrs, json={"job_id": job_id, "cv_id": cv2_id})
+        self.assertEqual(ap2.status_code, 200, ap2.text)
+        app2_id = ap2.json()["id"]
+        self.assertNotEqual(app2_id, app1_id)
+
+        hr_apps_2 = [a for a in self.client.get("/applications", headers=hr_hdrs).json() if a["job_id"] == job_id]
+        self.assertEqual([a["id"] for a in hr_apps_2], [app2_id])
+        self.assertEqual(hr_apps_2[0]["cv"], "cv2_v1.docx")
+
+        # 3rd cycle: withdraw app2, upload v2 for CV2, and re-apply with updated version
+        with patch.object(main.httpx, "post", return_value=httpx.Response(200, request=httpx.Request("POST", "http://rag"))):
+            self.assertEqual(self.client.post(f"/applications/{app2_id}/withdraw", headers=cand_hdrs).status_code, 200)
+
+        ver2 = self.client.post(
+            f"/cvs/{cv2_id}/versions",
+            headers=cand_hdrs,
+            files={"file": ("cv2_v2.docx", _make_docx_bytes("CV2 v2 updated content."))},
+        )
+        self.assertEqual(ver2.status_code, 202)
+        v2_id = ver2.json()["cv_version_id"]
+
+        ap3 = self.client.post("/applications", headers=cand_hdrs, json={"job_id": job_id, "cv_id": cv2_id})
+        self.assertEqual(ap3.status_code, 200, ap3.text)
+        app3_id = ap3.json()["id"]
+        self.assertNotEqual(app3_id, app2_id)
+        self.assertEqual(ap3.json()["cv_version_id"], v2_id)
+
+        hr_apps_3 = [a for a in self.client.get("/applications", headers=hr_hdrs).json() if a["job_id"] == job_id]
+        self.assertEqual([a["id"] for a in hr_apps_3], [app3_id])
+        self.assertEqual(hr_apps_3[0]["cv_version_id"], v2_id)
+
+    def test_legacy_sqlite_applications_unique_constraint_migration(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+            db_path = Path(tmpdir) / "legacy_apps.db"
+            legacy_engine = create_engine(f"sqlite:///{db_path}")
+            try:
+                with legacy_engine.begin() as conn:
+                    conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, email VARCHAR(255))"))
+                    conn.execute(text("CREATE TABLE organizations (id INTEGER PRIMARY KEY, name VARCHAR(255))"))
+                    conn.execute(text("CREATE TABLE jobs (id INTEGER PRIMARY KEY, title VARCHAR(255))"))
+                    conn.execute(text("CREATE TABLE cvs (id INTEGER PRIMARY KEY, filename VARCHAR(255))"))
+                    conn.execute(text("CREATE TABLE cv_versions (id INTEGER PRIMARY KEY, cv_id INTEGER REFERENCES cvs(id))"))
+                    conn.execute(
+                        text(
+                            "CREATE TABLE applications ("
+                            "id INTEGER PRIMARY KEY, "
+                            "org_id INTEGER REFERENCES organizations(id), "
+                            "job_id INTEGER NOT NULL REFERENCES jobs(id), "
+                            "cv_id INTEGER NOT NULL REFERENCES cvs(id), "
+                            "cv_version_id INTEGER REFERENCES cv_versions(id), "
+                            "candidate_id INTEGER NOT NULL REFERENCES users(id), "
+                            "status VARCHAR(30) NOT NULL DEFAULT 'submitted', "
+                            "jd_revision_id INTEGER, "
+                            "access_epoch INTEGER NOT NULL DEFAULT 1, "
+                            "revoked_at TIMESTAMP, "
+                            "created_at TIMESTAMP, "
+                            "updated_at TIMESTAMP, "
+                            "UNIQUE (job_id, candidate_id))"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "CREATE TABLE application_reviews ("
+                            "id INTEGER PRIMARY KEY, "
+                            "application_id INTEGER NOT NULL REFERENCES applications(id), "
+                            "actor_id INTEGER NOT NULL REFERENCES users(id), "
+                            "status VARCHAR(30) NOT NULL, "
+                            "note TEXT DEFAULT '')"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "CREATE TABLE processing_tasks ("
+                            "id INTEGER PRIMARY KEY, "
+                            "cv_id INTEGER NOT NULL REFERENCES cvs(id), "
+                            "application_id INTEGER REFERENCES applications(id), "
+                            "kind VARCHAR(30) NOT NULL)"
+                        )
+                    )
+                    conn.execute(text("INSERT INTO users (id, email) VALUES (1, 'cand@example.com')"))
+                    conn.execute(text("INSERT INTO organizations (id, name) VALUES (1, 'Acme')"))
+                    conn.execute(text("INSERT INTO jobs (id, title) VALUES (1, 'Eng')"))
+                    conn.execute(text("INSERT INTO cvs (id, filename) VALUES (1, 'cv1.pdf'), (2, 'cv2.pdf')"))
+                    conn.execute(text("INSERT INTO cv_versions (id, cv_id) VALUES (1, 1), (2, 2)"))
+                    conn.execute(
+                        text(
+                            "INSERT INTO applications (id, org_id, job_id, cv_id, cv_version_id, candidate_id, status, access_epoch, revoked_at) "
+                            "VALUES (1, 1, 1, 1, 1, 1, 'withdrawn', 2, '2026-12-01 00:00:00')"
+                        )
+                    )
+                    conn.execute(
+                        text("INSERT INTO application_reviews (id, application_id, actor_id, status, note) VALUES (1, 1, 1, 'withdrawn', 'old')")
+                    )
+                    conn.execute(
+                        text("INSERT INTO processing_tasks (id, cv_id, application_id, kind) VALUES (1, 1, 1, 'purge_scope')")
+                    )
+
+                database._migrate_applications_unique_constraint(legacy_engine)
+
+                with legacy_engine.begin() as conn:
+                    # Existing row and child rows must remain intact, and child FK DDL must still point to `applications`
+                    self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM applications")).scalar(), 1)
+                    self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM application_reviews")).scalar(), 1)
+                    self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM processing_tasks")).scalar(), 1)
+
+                    rev_sql = conn.execute(
+                        text("SELECT sql FROM sqlite_master WHERE type='table' AND name='application_reviews'")
+                    ).scalar()
+                    task_sql = conn.execute(
+                        text("SELECT sql FROM sqlite_master WHERE type='table' AND name='processing_tasks'")
+                    ).scalar()
+                    self.assertIn("REFERENCES applications", rev_sql)
+                    self.assertNotIn("_applications_migrated", rev_sql)
+                    self.assertIn("REFERENCES applications", task_sql)
+                    self.assertNotIn("_applications_migrated", task_sql)
+
+                    # Re-applying after withdrawal now succeeds with a new row
+                    conn.execute(
+                        text(
+                            "INSERT INTO applications (id, org_id, job_id, cv_id, cv_version_id, candidate_id, status, access_epoch, revoked_at) "
+                            "VALUES (2, 1, 1, 2, 2, 1, 'submitted', 1, NULL)"
+                        )
+                    )
+
+                # Second active application for the same (job_id, candidate_id) must be blocked by partial unique index
+                with self.assertRaises(IntegrityError):
+                    with legacy_engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                "INSERT INTO applications (id, org_id, job_id, cv_id, cv_version_id, candidate_id, status, access_epoch, revoked_at) "
+                                "VALUES (3, 1, 1, 2, 2, 1, 'submitted', 1, NULL)"
+                            )
+                        )
+            finally:
+                legacy_engine.dispose()
 
 
 if __name__ == "__main__":

@@ -295,7 +295,13 @@ class IApplicationRepository(ABC):
         ...
 
     @abstractmethod
-    def get_application_for_job_and_candidate(self, job_id: int, candidate_id: int) -> Any | None:
+    def get_application_for_job_and_candidate(
+        self,
+        job_id: int,
+        candidate_id: int,
+        *,
+        active_only: bool = True,
+    ) -> Any | None:
         ...
 
     @abstractmethod
