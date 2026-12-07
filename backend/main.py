@@ -17,6 +17,7 @@ import jwt
 from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pwdlib import PasswordHash
 from sqlalchemy.orm import Session
 
@@ -27,6 +28,8 @@ from application.auth_service import (
     GatewayTimeoutError,
     ServiceError,
     ServiceUnavailableError,
+    audit_safe,
+    commit_safe,
 )
 from application.cv_service import CVService
 from application.job_service import JobService
@@ -38,9 +41,18 @@ from domain.policies import PIIRedactor
 from domain.repositories import ChunkRegistrationSpec
 from domain.scope_token import sign_scope_token
 from infrastructure.file_storage import LocalPrivateFileStorage
+from infrastructure.google_oauth import (
+    VALID_OAUTH_ROLES,
+    GoogleOAuthAdapter,
+    create_oauth_state,
+    verify_oauth_state,
+)
+from infrastructure.queue_adapter import inspect_rabbitmq_status
 from infrastructure.repositories import SQLAlchemyRepositoryAdapter
 from presentation.schemas import (
+    AIModelUpdateInput,
     ApplyInput,
+    GoogleCallbackInput,
     JobClaimInput,
     JobCompleteInput,
     JobFailInput,
@@ -48,6 +60,8 @@ from presentation.schemas import (
     JobLeaseInput,
     LoginInput,
     NormalizeCriteriaInput,
+    NotifyCandidateInput,
+    OrganizationCreateInput,
     OutboxClaimInput,
     OutboxFailInput,
     ProfileInput,
@@ -69,6 +83,7 @@ migrate_legacy_data()
 RAG = os.getenv("RAG_URL", "http://rag:8000")
 FILE_ROOT = Path(os.getenv("FILE_ROOT", "/data/files"))
 file_storage = LocalPrivateFileStorage(FILE_ROOT)
+google_oauth = GoogleOAuthAdapter()
 
 # Dedicated concurrency bulkhead for RAG analysis calls (A-01 / A-03)
 _RAG_MAX_CONCURRENCY = max(1, int(os.getenv("RAG_MAX_CONCURRENCY", "16")))
@@ -328,6 +343,52 @@ def login(data: LoginInput, request: Request, db: Session = Depends(db_session))
     )
 
 
+@app.get("/auth/google/config")
+def google_oauth_config():
+    configured = google_oauth.is_configured()
+    return {
+        "enabled": configured,
+        "client_id": google_oauth.client_id if configured else None,
+    }
+
+
+@app.get("/auth/google/url")
+def google_oauth_url(role: str = "candidate"):
+    if role not in VALID_OAUTH_ROLES:
+        raise HTTPException(400, "Invalid OAuth role")
+    if not google_oauth.is_configured():
+        raise ServiceUnavailableError("Google OAuth is not configured")
+    state = create_oauth_state(SECRET, role=role)
+    return {
+        "auth_url": google_oauth.build_authorize_url(state),
+        "state": state,
+    }
+
+
+@app.post("/auth/google/callback")
+def google_oauth_callback(
+    data: GoogleCallbackInput,
+    request: Request,
+    db: Session = Depends(db_session),
+):
+    try:
+        claims = verify_oauth_state(SECRET, data.state)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not google_oauth.is_configured():
+        raise ServiceUnavailableError("Google OAuth is not configured")
+    try:
+        userinfo = google_oauth.exchange_code_for_userinfo(data.code)
+    except (RuntimeError, ValueError) as exc:
+        raise BadGatewayError(str(exc)) from exc
+    auth = _auth_service(_repo(db))
+    return auth.login_with_google(
+        userinfo,
+        role=str(claims.get("role", "candidate")),
+        request_id=request.state.request_id,
+    )
+
+
 @app.get("/me")
 def me(user: User = Depends(current_user), db: Session = Depends(db_session)):
     auth = _auth_service(_repo(db))
@@ -424,6 +485,17 @@ def delete_job(
     return job_svc.close_job(user, job_id, request_id=request.state.request_id)
 
 
+@app.post("/jobs/{job_id}/reopen")
+def reopen_job(
+    job_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, job_svc, _, _, _ = _build_services(db)
+    return job_svc.reopen_job(user, job_id, request_id=request.state.request_id)
+
+
 @app.get("/jobs/{jid}/versions")
 def versions(
     jid: int,
@@ -465,6 +537,36 @@ def list_cvs(
 ):
     _, _, cv_svc, _, _ = _build_services(db)
     return cv_svc.list_cvs(user, request_id=request.state.request_id)
+
+
+@app.post("/cvs/{cv_id}/versions", status_code=202)
+async def upload_cv_version(
+    cv_id: int,
+    request: Request,
+    file: UploadFile = File(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, cv_svc, _, _ = _build_services(db)
+    content = await file.read(2 * 1024 * 1024 + 1)
+    return cv_svc.upload_cv_version(
+        user,
+        cv_id,
+        filename=file.filename or "",
+        content=content,
+        request_id=request.state.request_id,
+    )
+
+
+@app.get("/cvs/{cv_id}/versions")
+def list_cv_versions(
+    cv_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, cv_svc, _, _ = _build_services(db)
+    return cv_svc.list_cv_versions(user, cv_id, request_id=request.state.request_id)
 
 
 @app.delete("/cvs/{cv_id}")
@@ -554,6 +656,71 @@ def review_history(
 ):
     _, _, _, review_svc, _ = _build_services(db)
     return review_svc.review_history(user, aid, request_id=request.state.request_id)
+
+
+@app.post("/applications/{application_id}/notify")
+def notify_candidate(
+    application_id: int,
+    data: NotifyCandidateInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.notify_candidate(
+        user,
+        application_id,
+        title=data.title,
+        message=data.message,
+        kind=data.kind,
+        request_id=request.state.request_id,
+    )
+
+
+@app.get("/applications/{application_id}/notifications")
+def list_application_notifications(
+    application_id: int,
+    request: Request,
+    limit: int = 50,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.list_application_notifications(
+        user,
+        application_id,
+        limit=limit,
+        request_id=request.state.request_id,
+    )
+
+
+@app.get("/notifications")
+def list_notifications(
+    limit: int = 50,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.list_notifications(user, limit=limit)
+
+
+@app.post("/notifications/{notification_id}/read")
+def mark_notification_read(
+    notification_id: int,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.mark_notification_read(user, notification_id)
+
+
+@app.post("/notifications/read-all")
+def mark_all_notifications_read(
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, _, _, review_svc, _ = _build_services(db)
+    return review_svc.mark_all_notifications_read(user)
 
 
 @app.get("/applications/{aid}/candidate")
@@ -656,6 +823,62 @@ def assign_organization(
     return auth.assign_organization(user, uid, org_id, request_id=request.state.request_id)
 
 
+@app.post("/admin/organizations")
+def create_organization(
+    data: OrganizationCreateInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    auth = _auth_service(_repo(db))
+    return auth.create_organization(user, data.name, request_id=request.state.request_id)
+
+
+@app.put("/admin/ai-model")
+def update_ai_model(
+    data: AIModelUpdateInput,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    repo = _repo(db)
+    auth = _auth_service(repo)
+    auth.require_role(user, "admin", request_id=request.state.request_id)
+    try:
+        response = httpx.put(
+            RAG + "/internal/ai-model",
+            headers=_internal_headers(),
+            json={"model": data.model},
+            timeout=5.0,
+        )
+        if response.status_code == 422:
+            detail = "Unsupported AI model"
+            try:
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("detail"):
+                    detail = str(payload["detail"])
+            except ValueError:
+                pass
+            raise HTTPException(422, detail)
+        response.raise_for_status()
+        result = response.json()
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        raise ServiceUnavailableError("RAG service unavailable") from exc
+
+    audit_safe(
+        repo,
+        user.id,
+        "update ai model",
+        resource_ref=f"model:{data.model}",
+        request_id=request.state.request_id,
+        fail_closed=True,
+    )
+    commit_safe(repo, fail_closed_audit=True)
+    return result
+
+
 @app.post("/admin/tasks/{tid}/retry")
 def retry(
     tid: int,
@@ -695,16 +918,25 @@ def service_status(request: Request, user: User = Depends(current_user), db: Ses
 
     counts = repo.count_processing_jobs_by_status()
     outbox_pending = repo.count_pending_outbox_events()
-    queue_provider = "rabbitmq" if os.getenv("RABBITMQ_URL", "").strip() else "outbox_polling"
+    rmq_url = os.getenv("RABBITMQ_URL", "").strip()
+    if rmq_url:
+        rmq_info = inspect_rabbitmq_status(rmq_url, timeout=1.5)
+        queue_provider = "rabbitmq"
+        queue_status = rmq_info["status"]
+        dlq_depth = int(rmq_info.get("dlq_depth", 0))
+    else:
+        queue_provider = "outbox_polling"
+        queue_status = "available"
+        dlq_depth = 0
     return {
         "api": "available",
         "database": "available",
         "rag": ai,
         "queue": {
             "provider": queue_provider,
-            "status": "available",
+            "status": queue_status,
             "outbox_pending": outbox_pending,
-            "dlq_depth": 0,
+            "dlq_depth": dlq_depth,
         },
         "workers": workers,
         "queued": counts.queued,
@@ -1026,3 +1258,55 @@ def internal_worker_heartbeat(body: WorkerHeartbeatInput, db: Session = Depends(
     repo.record_worker_heartbeat(body.worker_id, status=body.status)
     repo.commit()
     return {"ok": True}
+
+
+# -----------------------------------------------------------------------------
+# Optional Single-Service SPA Static Hosting (when STATIC_WEB_DIR is configured)
+# -----------------------------------------------------------------------------
+
+
+class _ApiPrefixMiddleware:
+    """Pure ASGI middleware stripping a leading `/api` prefix when serving SPA + API together."""
+
+    def __init__(self, app_asgi: Any) -> None:
+        self.app = app_asgi
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            if path == "/api" or path.startswith("/api/"):
+                scope = dict(scope)
+                scope["path"] = path[4:] or "/"
+                raw_path = scope.get("raw_path")
+                if isinstance(raw_path, (bytes, bytearray)):
+                    raw_bytes = bytes(raw_path)
+                    if raw_bytes == b"/api" or raw_bytes.startswith(b"/api/"):
+                        scope["raw_path"] = raw_bytes[4:] or b"/"
+        await self.app(scope, receive, send)
+
+
+_static_dir_env = os.getenv("STATIC_WEB_DIR", "").strip()
+if _static_dir_env:
+    _static_dir = Path(_static_dir_env)
+    _static_index = _static_dir / "index.html"
+    if _static_index.is_file():
+        _static_root = _static_dir.resolve()
+        app.add_middleware(_ApiPrefixMiddleware)
+        _assets_dir = _static_dir / "assets"
+        if _assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="spa-assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str):
+            if (
+                full_path == "api"
+                or full_path.startswith("api/")
+                or full_path == "internal"
+                or full_path.startswith("internal/")
+            ):
+                raise HTTPException(404, "Not found")
+            if full_path:
+                candidate = (_static_dir / full_path).resolve()
+                if candidate.is_relative_to(_static_root) and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(_static_index)

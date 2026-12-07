@@ -189,7 +189,7 @@ def _get_or_create_application(
     status: str = "submitted",
     note: str = "",
 ) -> Application:
-    existing = repo.get_application_for_job_and_candidate(job.id, candidate.id)
+    existing = repo.get_application_for_job_and_candidate(job.id, candidate.id, active_only=False)
     if existing:
         if existing.org_id is None:
             existing.org_id = org_id

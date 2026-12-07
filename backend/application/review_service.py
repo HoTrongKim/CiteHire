@@ -21,6 +21,26 @@ from domain.repositories import IRepositoryUnitOfWork
 
 VALID_STATUSES = frozenset({"submitted", "in_review", "shortlisted", "hired", "rejected", "withdrawn"})
 TERMINAL_STATUSES = frozenset({"hired", "rejected", "withdrawn"})
+VALID_NOTIFICATION_KINDS = frozenset({"status_update", "hr_message", "interview_invite"})
+
+_STATUS_NOTIFICATION_TEMPLATES: dict[str, tuple[str, str]] = {
+    "in_review": (
+        "Hồ sơ vị trí {job_title} đang được đánh giá",
+        "Nhà tuyển dụng đang xem xét hồ sơ ứng tuyển của bạn.",
+    ),
+    "shortlisted": (
+        "Chúc mừng! Hồ sơ vị trí {job_title} đã vào vòng sau",
+        "Hồ sơ của bạn đã được nhà tuyển dụng chọn vào vòng tiếp theo.",
+    ),
+    "hired": (
+        "Chúc mừng! Bạn đã trúng tuyển vị trí {job_title}",
+        "Nhà tuyển dụng đã xác nhận kết quả trúng tuyển cho hồ sơ của bạn.",
+    ),
+    "rejected": (
+        "Cập nhật kết quả ứng tuyển vị trí {job_title}",
+        "Cảm ơn bạn đã ứng tuyển. Nhà tuyển dụng đã cập nhật kết quả xét duyệt hồ sơ.",
+    ),
+}
 
 # Non-terminal same-state updates allow HR to append review notes while keeping the current stage.
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -100,7 +120,7 @@ class ReviewService:
         ):
             raise NotFoundError("Job or CV not found")
 
-        if self._repo.get_application_for_job_and_candidate(job.id, user.id) is not None:
+        if self._repo.get_application_for_job_and_candidate(job.id, user.id, active_only=True) is not None:
             raise ConflictError("Already applied")
 
         pinned_jd_rev_id = job.active_jd_version_id
@@ -206,11 +226,43 @@ class ReviewService:
                 pass
         return {"message": "Withdrawn", "access_epoch": revoked.access_epoch}
 
+    @staticmethod
+    def _serialize_notification(
+        notif: Any,
+        job: Any | None = None,
+        org: Any | None = None,
+        sender: Any | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": notif.id,
+            "kind": notif.kind,
+            "title": notif.title,
+            "message": notif.message,
+            "status": notif.status,
+            "is_read": bool(notif.is_read),
+            "read_at": notif.read_at,
+            "created_at": notif.created_at,
+            "application_id": notif.application_id,
+            "job_id": notif.job_id,
+            "job_title": job.title if job is not None else "",
+            "org_name": org.name if org is not None else "",
+            "sender_name": sender.name if sender is not None else "",
+        }
+
     def list_applications(self, user: Any) -> list[dict[str, Any]]:
         if user.role == "candidate":
             rows = self._repo.list_applications_for_candidate(user.id)
+            unread_by_app = self._repo.count_unread_notifications_by_application(user.id)
+            latest_notes = self._repo.get_latest_review_notes_by_application([a.id for a, _, _ in rows])
+            latest_notif_msg: dict[int, str] = {}
+            for notif, _, _, _ in self._repo.list_notifications_for_user(user.id, limit=100):
+                if notif.application_id is not None and notif.application_id not in latest_notif_msg:
+                    latest_notif_msg[notif.application_id] = (notif.message or notif.title or "").strip()
         elif user.role == "recruiter":
             rows = self._repo.list_applications_for_recruiter(user)
+            unread_by_app = {}
+            latest_notes = {}
+            latest_notif_msg = {}
         else:
             raise ForbiddenError("Access denied")
         return [
@@ -224,6 +276,17 @@ class ReviewService:
                 "status": a.status,
                 "revoked": a.revoked_at is not None,
                 "jd_revision_id": a.jd_revision_id,
+                **(
+                    {
+                        "unread_notifications": unread_by_app.get(a.id, 0),
+                        "latest_note": (
+                            latest_notif_msg.get(a.id)
+                            or (latest_notes[a.id][0] if a.id in latest_notes else "")
+                        ),
+                    }
+                    if user.role == "candidate"
+                    else {}
+                ),
             }
             for a, j, c in rows
         ]
@@ -272,6 +335,22 @@ class ReviewService:
 
         safe_note = PIIRedactor.redact_text((note or "").strip())
         self._repo.update_application_status(application_id, user.id, target_status, safe_note)
+        tpl_title, tpl_msg = _STATUS_NOTIFICATION_TEMPLATES.get(
+            target_status,
+            ("Cập nhật trạng thái hồ sơ vị trí {job_title}", "Nhà tuyển dụng đã cập nhật trạng thái hồ sơ của bạn."),
+        )
+        notif_org_id = application.org_id or job.org_id
+        self._repo.create_notification(
+            application.candidate_id,
+            sender_id=user.id,
+            org_id=notif_org_id,
+            application_id=application.id,
+            job_id=job.id,
+            kind="status_update",
+            title=tpl_title.format(job_title=job.title),
+            message=safe_note or tpl_msg,
+            status=target_status,
+        )
         audit_safe(
             self._repo,
             user.id,
@@ -282,6 +361,113 @@ class ReviewService:
         )
         self._repo.commit()
         return {"message": "Updated", "status": target_status}
+
+    def notify_candidate(
+        self,
+        user: Any,
+        application_id: int,
+        *,
+        title: str,
+        message: str,
+        kind: str = "hr_message",
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an explicit HR notification (message or interview invite) to the candidate."""
+        application, _, job = self.require_authorized_application(
+            user,
+            application_id,
+            request_id=request_id,
+        )
+        clean_kind = (kind or "hr_message").strip().lower()
+        if clean_kind not in VALID_NOTIFICATION_KINDS:
+            raise UnprocessableEntityError("Invalid notification kind")
+        safe_title = PIIRedactor.redact_text((title or "").strip())[:255]
+        safe_message = PIIRedactor.redact_text((message or "").strip())[:2000]
+        if not safe_title or not safe_message:
+            raise UnprocessableEntityError("Notification title and message are required")
+
+        notif_org_id = application.org_id or job.org_id
+        notif = self._repo.create_notification(
+            application.candidate_id,
+            sender_id=user.id,
+            org_id=notif_org_id,
+            application_id=application.id,
+            job_id=job.id,
+            kind=clean_kind,
+            title=safe_title,
+            message=safe_message,
+            status=application.status,
+        )
+        audit_safe(
+            self._repo,
+            user.id,
+            f"notify candidate for application {application_id}",
+            org_id=notif_org_id,
+            resource_ref=f"app:{application_id}",
+            request_id=request_id,
+            fail_closed=True,
+        )
+        commit_safe(self._repo, fail_closed_audit=True)
+        org = self._repo.get_organization(notif_org_id) if notif_org_id is not None else None
+        return self._serialize_notification(notif, job=job, org=org, sender=user)
+
+    def list_notifications(self, user: Any, *, limit: int = 50) -> dict[str, Any]:
+        safe_limit = max(1, min(100, int(limit)))
+        rows = self._repo.list_notifications_for_user(user.id, limit=safe_limit)
+        unread_count = self._repo.count_unread_notifications(user.id)
+        return {
+            "unread_count": unread_count,
+            "items": [self._serialize_notification(n, job=j, org=o, sender=s) for n, j, o, s in rows],
+        }
+
+    def list_application_notifications(
+        self,
+        user: Any,
+        application_id: int,
+        *,
+        limit: int = 50,
+        request_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        application = self._repo.get_application(application_id)
+        if application is None:
+            raise NotFoundError("Application not found")
+        if user.role == "candidate":
+            if application.candidate_id != user.id:
+                audit_safe(
+                    self._repo,
+                    user.id,
+                    f"denied notifications app {application_id}",
+                    outcome="denied",
+                    resource_ref=f"app:{application_id}",
+                    request_id=request_id,
+                    fail_closed=True,
+                )
+                commit_safe(self._repo, fail_closed_audit=True)
+                raise NotFoundError("Application not found")
+        else:
+            self.require_authorized_application(user, application_id, request_id=request_id)
+
+        rows = self._repo.list_notifications_for_application(application_id, limit=max(1, min(100, int(limit))))
+        return [self._serialize_notification(n, job=j, org=o, sender=s) for n, j, o, s in rows]
+
+    def mark_notification_read(self, user: Any, notification_id: int) -> dict[str, Any]:
+        row = self._repo.mark_notification_read(notification_id, user.id)
+        if row is None:
+            raise NotFoundError("Notification not found")
+        self._repo.commit()
+        return {
+            "id": row.id,
+            "is_read": bool(row.is_read),
+            "unread_count": self._repo.count_unread_notifications(user.id),
+        }
+
+    def mark_all_notifications_read(self, user: Any) -> dict[str, Any]:
+        marked = self._repo.mark_all_notifications_read(user.id)
+        self._repo.commit()
+        return {
+            "marked": marked,
+            "unread_count": 0,
+        }
 
     def review_history(
         self,

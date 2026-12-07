@@ -519,6 +519,26 @@ def analyze(
     return payload
 
 
+class AIModelUpdate(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+
+
+@app.put("/internal/ai-model", dependencies=[Depends(verify_internal_token)])
+def update_ai_model(body: AIModelUpdate):
+    setter = getattr(_llm_adapter, "set_model", None)
+    if setter is None:
+        raise HTTPException(422, "Active LLM provider does not support runtime model switching")
+    try:
+        selected = setter(body.model)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {
+        "model": selected,
+        "model_version": _llm_adapter.model_version,
+        "available_models": list(getattr(_llm_adapter, "available_models", [selected])),
+    }
+
+
 @app.get("/health")
 def readiness():
     vec_health = _vector_adapter.health()
@@ -541,6 +561,12 @@ def readiness():
         "vector_provider": vec_health["provider"],
         "cache": cache_health["status"],
         "llm_provider": llm_health["provider"],
+        "llm_model": llm_health.get("model", getattr(_llm_adapter, "model", None)),
+        "model_version": llm_health.get("model_version", _llm_adapter.model_version),
+        "available_models": llm_health.get(
+            "available_models", getattr(_llm_adapter, "available_models", [])
+        ),
+        "vision_model": llm_health.get("vision_model", getattr(_llm_adapter, "vision_model", None)),
         "llm_configured": llm_health["configured"],
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
         "embedding_version": _embed_adapter.embedding_version,

@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from domain.entities import ActorContext
 from domain.policies import AccessDeniedError, AccessPolicy, PIIRedactor
+from domain.ports import GoogleUserInfo
 from domain.repositories import IRepositoryUnitOfWork
 
 
@@ -211,7 +212,13 @@ class AuthService:
         if self._verify_password is None or self._issue_token is None:
             raise ServiceUnavailableError("Authentication provider not configured")
         user = self._repo.get_user_by_email((email or "").strip().lower())
-        if not user or not user.active or not self._verify_password(password, user.password_hash):
+        if (
+            not user
+            or not user.active
+            or not user.password_hash
+            or str(user.password_hash).startswith("!")
+            or not self._verify_password(password, user.password_hash)
+        ):
             audit_safe(
                 self._repo,
                 user.id if user else None,
@@ -240,6 +247,96 @@ class AuthService:
             "name": user.name,
             "role": user.role,
             "org_id": org_id,
+            "avatar_url": getattr(user, "avatar_url", None),
+            "auth_provider": getattr(user, "auth_provider", "local") or "local",
+        }
+
+    def login_with_google(
+        self,
+        userinfo: GoogleUserInfo,
+        *,
+        role: str = "candidate",
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        if self._issue_token is None:
+            raise ServiceUnavailableError("Authentication provider not configured")
+        if role not in ("candidate", "recruiter"):
+            raise ValidationError("Invalid role")
+
+        clean_sub = (userinfo.sub or "").strip() if userinfo else ""
+        clean_email = (userinfo.email or "").strip().lower() if userinfo else ""
+        if not clean_sub or not clean_email:
+            raise ValidationError("Google profile missing required sub or email")
+        if not userinfo.email_verified:
+            raise UnauthorizedError("Google email is not verified")
+
+        clean_name = ((userinfo.name or "").strip() or clean_email.split("@", 1)[0])[:255]
+        clean_avatar = userinfo.avatar_url.strip() if userinfo.avatar_url and userinfo.avatar_url.strip() else None
+
+        user = self._repo.get_user_by_google_sub(clean_sub)
+        if user is None:
+            existing = self._repo.get_user_by_email(clean_email)
+            if existing is not None:
+                if not existing.active:
+                    audit_safe(
+                        self._repo,
+                        existing.id,
+                        "login google failed",
+                        outcome="denied",
+                        request_id=request_id,
+                    )
+                    self._repo.commit()
+                    raise UnauthorizedError("Invalid credentials")
+                user = self._repo.link_google_account(
+                    existing.id,
+                    clean_sub,
+                    avatar_url=clean_avatar,
+                )
+            else:
+                user = self._repo.create_user(
+                    email=clean_email,
+                    name=clean_name,
+                    password_hash="!google-oauth",
+                    role=role,
+                    auth_provider="google",
+                    google_sub=clean_sub,
+                    avatar_url=clean_avatar,
+                )
+                if user.role == "recruiter":
+                    org = self._repo.create_organization(user.name)
+                    self._repo.add_or_update_membership(org.id, user.id, role="recruiter", status="active")
+
+        if user is None or not user.active:
+            audit_safe(
+                self._repo,
+                user.id if user else None,
+                "login google failed",
+                outcome="denied",
+                request_id=request_id,
+            )
+            self._repo.commit()
+            raise UnauthorizedError("Invalid credentials")
+
+        token = self._issue_token(user.id)
+        org_id = self._repo.get_primary_org_id(user.id)
+        audit_safe(
+            self._repo,
+            user.id,
+            "login google",
+            org_id=org_id,
+            outcome="success",
+            resource_ref=f"user:{user.id}",
+            request_id=request_id,
+        )
+        self._repo.commit()
+        return {
+            "id": user.id,
+            "token": token,
+            "name": user.name,
+            "role": user.role,
+            "org_id": org_id,
+            "avatar_url": getattr(user, "avatar_url", None),
+            "auth_provider": getattr(user, "auth_provider", "google") or "google",
         }
 
     def get_me(self, user: Any) -> dict[str, Any]:
@@ -250,6 +347,8 @@ class AuthService:
             "email": user.email,
             "role": user.role,
             "org_id": org_id,
+            "avatar_url": getattr(user, "avatar_url", None),
+            "auth_provider": getattr(user, "auth_provider", "local") or "local",
             "phone_masked": PIIRedactor.mask_phone(user.phone),
             "profile_summary": user.profile_summary,
         }
@@ -385,6 +484,35 @@ class AuthService:
         )
         commit_safe(self._repo, fail_closed_audit=True)
         return {"organization_id": org_id}
+
+    def create_organization(
+        self,
+        admin_user: Any,
+        name: str,
+        *,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.require_role(admin_user, "admin", request_id=request_id)
+        clean_name = (name or "").strip()
+        if not clean_name or len(clean_name) > 255:
+            raise ValidationError("Invalid organization name (1-255 characters)")
+        org = self._repo.create_organization(clean_name)
+        audit_safe(
+            self._repo,
+            admin_user.id,
+            f"create organization {org.name}",
+            org_id=org.id,
+            outcome="success",
+            resource_ref=f"org:{org.id}",
+            request_id=request_id,
+            fail_closed=True,
+        )
+        commit_safe(self._repo, fail_closed_audit=True)
+        return {
+            "id": org.id,
+            "name": org.name,
+            "status": getattr(org, "status", "active"),
+        }
 
     def retry_failed_task(
         self,

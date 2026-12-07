@@ -1,28 +1,36 @@
 {
   "schema_version": "1.0",
   "project": "CiteHire-G3",
-  "llm_provider": "gemini",
+  "llm_provider": "openai",
   "supported_llm_providers": [
     "gemini",
     "openai",
     "ollama"
   ],
-  "model_version": "gemini:gemini-2.5-flash",
+  "model_version": "openai:cohere/command-a",
   "default_models": {
     "gemini": "gemini-2.5-flash",
-    "openai": "gpt-4o-mini",
+    "openai": "cohere/command-a",
     "ollama": "llama3.1:8b"
   },
+  "available_models": [
+    "cohere/command-a",
+    "cohere/command-a-plus",
+    "cohere/command-a-vision",
+    "sensenova/sensenova-6.8-flash-lite",
+    "cohere/command-a-reasoning"
+  ],
+  "vision_model": "cohere/command-a-vision",
   "prompt_version": "v2.0-defensive-cited",
-  "embedding_provider": "gemini",
+  "embedding_provider": "local",
   "supported_embedding_providers": [
     "gemini",
     "openai",
     "ollama",
     "local"
   ],
-  "embedding_version": "gemini:gemini-embedding-001:768",
-  "embedding_model": "gemini-embedding-001",
+  "embedding_version": "local:multilingual-ngram-v1:768",
+  "embedding_model": "multilingual-ngram-v1",
   "embedding_dimension": 768,
   "vector_store_provider": "qdrant",
   "supported_vector_providers": [

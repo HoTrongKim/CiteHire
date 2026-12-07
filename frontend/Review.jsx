@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   IconActivity,
   IconAlert,
+  IconBell,
+  IconBuilding,
   IconCheck,
   IconClock,
   IconDownload,
@@ -12,6 +14,7 @@ import {
   IconLock,
   IconPlus,
   IconRefresh,
+  IconSend,
   IconServer,
   IconShield,
   IconSparkles,
@@ -132,6 +135,17 @@ function normalizeBreakers(raw) {
     return entries;
   }
   return [];
+}
+
+const NOTIFICATION_KIND_META = {
+  interview_invite: { label: 'Mời phỏng vấn', tone: 'ok' },
+  hr_message: { label: 'Thông báo từ HR', tone: 'warn' },
+  status_update: { label: 'Cập nhật trạng thái', tone: 'info' },
+};
+
+export function NotificationKindBadge({ kind }) {
+  const meta = NOTIFICATION_KIND_META[String(kind || '').toLowerCase()] || NOTIFICATION_KIND_META.hr_message;
+  return <span className={`badge badge-${meta.tone}`}>{meta.label}</span>;
 }
 
 export function StatusBadge({ value }) {
@@ -309,22 +323,32 @@ export function ReviewPanel({ api, application, refresh, notify }) {
   const [busy, setBusy] = useState(false);
   const [person, setPerson] = useState(null);
   const [history, setHistory] = useState([]);
+  const [sentNotifications, setSentNotifications] = useState([]);
   const [status, setStatus] = useState(initialStatus);
   const [note, setNote] = useState('');
+  const [notifKind, setNotifKind] = useState('hr_message');
+  const [notifTitle, setNotifTitle] = useState('');
+  const [notifMessage, setNotifMessage] = useState('');
+  const [sendingNotif, setSendingNotif] = useState(false);
   const [degradedInfo, setDegradedInfo] = useState(null);
 
   async function loadAll() {
-    const [repList, histList] = await Promise.all([
+    const [repList, histList, notifList] = await Promise.all([
       api(`/applications/${id}/reports`),
       api(`/applications/${id}/history`),
+      api(`/applications/${id}/notifications`),
     ]);
     setReports(repList);
     setHistory(histList);
+    setSentNotifications(Array.isArray(notifList) ? notifList : []);
   }
 
   useEffect(() => {
     setPerson(null);
     setDegradedInfo(null);
+    setNotifKind('hr_message');
+    setNotifTitle('');
+    setNotifMessage('');
     setStatus(G3_REVIEW_STATUSES.includes(application.status) ? application.status : 'in_review');
     loadAll().catch((e) => notify(e.message));
   }, [id, application.status]);
@@ -364,9 +388,39 @@ export function ReviewPanel({ api, application, refresh, notify }) {
       setNote('');
       await loadAll();
       if (refresh) await refresh();
-      notify('Đã cập nhật trạng thái hồ sơ.');
+      notify('Đã cập nhật trạng thái và gửi thông báo tới ứng viên.');
     } catch (e) {
       notify(e.message);
+    }
+  }
+
+  function applyNotifTemplate(kind, title, message) {
+    setNotifKind(kind);
+    setNotifTitle(title);
+    setNotifMessage(message);
+  }
+
+  async function sendNotification(e) {
+    e.preventDefault();
+    if (!notifTitle.trim() || !notifMessage.trim() || sendingNotif) return;
+    setSendingNotif(true);
+    try {
+      await api(`/applications/${id}/notify`, {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: notifKind,
+          title: notifTitle.trim(),
+          message: notifMessage.trim(),
+        }),
+      });
+      setNotifTitle('');
+      setNotifMessage('');
+      await loadAll();
+      notify('Đã gửi thông báo tới ứng viên.');
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setSendingNotif(false);
     }
   }
 
@@ -648,12 +702,136 @@ export function ReviewPanel({ api, application, refresh, notify }) {
             placeholder="Ví dụ: Phù hợp kỹ năng Python, hẹn phỏng vấn thứ 5"
           />
         </div>
-        <div style={{ gridColumn: '1 / -1' }}>
+        <div style={{ gridColumn: '1 / -1' }} className="row-actions">
           <button type="submit" className="btn btn-primary btn-sm">
             Lưu quyết định
           </button>
+          <span className="field-hint">Hệ thống tự động gửi thông báo trạng thái & ghi chú này đến ứng viên.</span>
         </div>
       </form>
+
+      {!application.revoked && application.status !== 'withdrawn' && (
+        <>
+          <div className="divider" />
+          <div className="row-actions" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+            <h3 style={{ margin: 0, fontSize: 16, display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <IconBell size={17} /> Gửi thông báo trực tiếp cho ứng viên
+            </h3>
+          </div>
+          <div className="quick-templates">
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={() =>
+                applyNotifTemplate(
+                  'interview_invite',
+                  `Mời phỏng vấn vị trí ${application.job}`,
+                  'Chào bạn, bộ phận Tuyển dụng trân trọng mời bạn tham gia buổi phỏng vấn trao đổi chuyên môn. Vui lòng phản hồi khung giờ thuận tiện trong tuần này.'
+                )
+              }
+            >
+              Mẫu: Mời phỏng vấn
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() =>
+                applyNotifTemplate(
+                  'hr_message',
+                  `Trao đổi bổ sung hồ sơ ${application.job}`,
+                  'Chào bạn, nhà tuyển dụng đã xem CV và muốn trao đổi thêm về kinh nghiệm dự án thực tế của bạn.'
+                )
+              }
+            >
+              Mẫu: Yêu cầu bổ sung thông tin
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() =>
+                applyNotifTemplate(
+                  'status_update',
+                  `Thông báo kết quả vòng xét duyệt ${application.job}`,
+                  'Cảm ơn bạn đã quan tâm vị trí tuyển dụng. Bộ phận Nhân sự xin cập nhật kết quả đánh giá hồ sơ của bạn.'
+                )
+              }
+            >
+              Mẫu: Thông báo kết quả
+            </button>
+          </div>
+          <form onSubmit={sendNotification} className="form-stack">
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor={`notif-kind-${id}`}>Loại thông báo</label>
+                <select
+                  id={`notif-kind-${id}`}
+                  className="select"
+                  value={notifKind}
+                  onChange={(e) => setNotifKind(e.target.value)}
+                >
+                  <option value="hr_message">Tin nhắn từ HR</option>
+                  <option value="interview_invite">Thư mời phỏng vấn</option>
+                  <option value="status_update">Cập nhật kết quả xét duyệt</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor={`notif-title-${id}`}>Tiêu đề thông báo</label>
+                <input
+                  id={`notif-title-${id}`}
+                  className="input"
+                  value={notifTitle}
+                  onChange={(e) => setNotifTitle(e.target.value)}
+                  placeholder="Ví dụ: Mời phỏng vấn vòng 1 - Thứ 5 lúc 14:00"
+                  required
+                />
+              </div>
+            </div>
+            <div className="field">
+              <label htmlFor={`notif-msg-${id}`}>Nội dung gửi ứng viên</label>
+              <textarea
+                id={`notif-msg-${id}`}
+                className="textarea"
+                style={{ minHeight: 80 }}
+                value={notifMessage}
+                onChange={(e) => setNotifMessage(e.target.value)}
+                placeholder="Nhập lịch hẹn phỏng vấn, yêu cầu bổ sung hoặc phản hồi cụ thể cho ứng viên..."
+                required
+              />
+            </div>
+            <div>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={sendingNotif}>
+                <IconSend size={14} />
+                {sendingNotif ? 'Đang gửi…' : 'Gửi thông báo'}
+              </button>
+            </div>
+          </form>
+        </>
+      )}
+
+      {sentNotifications.length > 0 && (
+        <div style={{ marginTop: 16 }}>
+          <strong style={{ fontSize: 13.5 }}>Thông báo đã gửi cho ứng viên ({sentNotifications.length})</strong>
+          <div className="sent-notif-list">
+            {sentNotifications.map((n) => (
+              <div className="sent-notif-item" key={n.id}>
+                <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                  <div className="row-actions" style={{ gap: 6 }}>
+                    <NotificationKindBadge kind={n.kind} />
+                    <strong>{n.title}</strong>
+                  </div>
+                  <div className="row-actions" style={{ gap: 8 }}>
+                    <span className={`badge ${n.is_read ? 'badge-ok' : ''}`}>
+                      {n.is_read ? 'Ứng viên đã xem' : 'Chưa xem'}
+                    </span>
+                    <span className="muted">{new Date(n.created_at).toLocaleString('vi-VN')}</span>
+                  </div>
+                </div>
+                {n.message && <p style={{ margin: '6px 0 0', fontSize: 13.5 }}>{n.message}</p>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {history.length > 0 && (
         <div style={{ marginTop: 16 }}>
@@ -688,7 +866,6 @@ export function ManageJob({ job, api, refresh, notify }) {
   const isClosed = (job.status || '').toLowerCase() === 'closed' || job.active === false;
 
   function openEditor() {
-    if (isClosed) return;
     if (!editing) {
       setEditTitle(job.title || '');
       setEditDesc(job.description || '');
@@ -730,10 +907,8 @@ export function ManageJob({ job, api, refresh, notify }) {
           type="button"
           className="btn btn-outline btn-sm"
           onClick={openEditor}
-          disabled={isClosed}
-          title={isClosed ? 'Tin tuyển dụng đã đóng không thể chỉnh sửa' : undefined}
         >
-          {editing && !isClosed ? 'Đóng chỉnh sửa' : 'Chỉnh sửa JD'}
+          {editing ? 'Đóng chỉnh sửa' : 'Chỉnh sửa JD'}
         </button>
         <button
           type="button"
@@ -749,28 +924,43 @@ export function ManageJob({ job, api, refresh, notify }) {
         >
           <IconLayers size={14} /> {showVersions ? 'Ẩn lịch sử' : 'Phiên bản cũ'}
         </button>
-        <button
-          type="button"
-          className="btn btn-danger btn-sm"
-          disabled={isClosed}
-          title={isClosed ? 'Tin tuyển dụng đã được đóng' : undefined}
-          onClick={async () => {
-            if (isClosed) return;
-            try {
-              await api(`/jobs/${job.id}`, { method: 'DELETE' });
-              setEditing(false);
-              await refresh();
-              notify('Đã đóng tin tuyển dụng.');
-            } catch (e) {
-              notify(e.message);
-            }
-          }}
-        >
-          {isClosed ? 'Đã đóng' : 'Đóng tin'}
-        </button>
+        {isClosed ? (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={async () => {
+              try {
+                await api(`/jobs/${job.id}/reopen`, { method: 'POST' });
+                await refresh();
+                notify('Đã mở lại tin tuyển dụng.');
+              } catch (e) {
+                notify(e.message);
+              }
+            }}
+          >
+            <IconRefresh size={14} /> Mở lại tin
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            onClick={async () => {
+              try {
+                await api(`/jobs/${job.id}`, { method: 'DELETE' });
+                setEditing(false);
+                await refresh();
+                notify('Đã đóng tin tuyển dụng.');
+              } catch (e) {
+                notify(e.message);
+              }
+            }}
+          >
+            Đóng tin
+          </button>
+        )}
       </div>
 
-      {editing && !isClosed && (
+      {editing && (
         <form
           className="form-stack"
           style={{ marginTop: 12 }}
@@ -900,12 +1090,19 @@ export function AdminConsole({ api, tab, notify }) {
   const [data, setData] = useState(null);
   const [services, setServices] = useState(null);
   const [auditFilter, setAuditFilter] = useState('all');
+  const [selectedModel, setSelectedModel] = useState('');
+  const [applyingModel, setApplyingModel] = useState(false);
+  const [newOrgName, setNewOrgName] = useState('');
+  const [creatingOrg, setCreatingOrg] = useState(false);
 
   async function load() {
     try {
       const [adminData, svcData] = await Promise.all([api('/admin'), api('/admin/services')]);
       setData(adminData);
       setServices(svcData);
+      const active = svcData?.rag?.llm_model || '';
+      const choices = Array.isArray(svcData?.rag?.available_models) ? svcData.rag.available_models : [];
+      setSelectedModel(active || choices[0] || '');
     } catch (e) {
       notify(e.message);
     }
@@ -922,6 +1119,44 @@ export function AdminConsole({ api, tab, notify }) {
       if (msg) notify(msg);
     } catch (e) {
       notify(e.message);
+    }
+  }
+
+  async function handleApplyModel() {
+    const model = selectedModel.trim();
+    if (!model || applyingModel) return;
+    setApplyingModel(true);
+    try {
+      const res = await api('/admin/ai-model', {
+        method: 'PUT',
+        body: JSON.stringify({ model }),
+      });
+      await load();
+      notify(`Đã áp dụng model AI: ${res.model || model}.`);
+    } catch (e) {
+      notify(e.message || 'Không thể cập nhật model AI.');
+    } finally {
+      setApplyingModel(false);
+    }
+  }
+
+  async function handleCreateOrg(e) {
+    e.preventDefault();
+    const name = newOrgName.trim();
+    if (!name || creatingOrg) return;
+    setCreatingOrg(true);
+    try {
+      const res = await api('/admin/organizations', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      setNewOrgName('');
+      await load();
+      notify(`Đã tạo tổ chức "${res.name || name}".`);
+    } catch (e) {
+      notify(e.message || 'Không thể tạo tổ chức mới.');
+    } finally {
+      setCreatingOrg(false);
     }
   }
 
@@ -949,6 +1184,10 @@ export function AdminConsole({ api, tab, notify }) {
       degradedReasons.push(`Circuit Breaker: ${openBreakers.map((b) => `${b.name}=${b.state}`).join(', ')}`);
     }
     if (queueDegraded) degradedReasons.push(`Hàng đợi (${queueStatus})`);
+
+    const activeModel = services?.rag?.llm_model || '';
+    const rawModels = Array.isArray(services?.rag?.available_models) ? services.rag.available_models : [];
+    const modelOptions = Array.from(new Set([...(activeModel ? [activeModel] : []), ...rawModels])).filter(Boolean);
 
     return (
       <>
@@ -1041,6 +1280,50 @@ export function AdminConsole({ api, tab, notify }) {
                       {services.rag?.llm_configured ? 'Đã kết nối API' : 'Chưa cấu hình key'}
                     </span>
                   </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Model đang hoạt động</span>
+                    <span className="badge badge-info mono">{services.rag?.llm_model || '—'}</span>
+                  </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Phiên bản model</span>
+                    <span className="badge mono">{services.rag?.model_version || '—'}</span>
+                  </div>
+                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                    <span>Vision Model (OCR)</span>
+                    <span className="badge mono">{services.rag?.vision_model || '—'}</span>
+                  </div>
+                  {modelOptions.length > 0 && (
+                    <>
+                      <div className="divider" style={{ margin: '4px 0' }} />
+                      <div className="field">
+                        <label htmlFor="admin-ai-model-select">Chuyển đổi Model AI</label>
+                        <div className="model-control-row">
+                          <select
+                            id="admin-ai-model-select"
+                            className="select"
+                            value={selectedModel}
+                            onChange={(e) => setSelectedModel(e.target.value)}
+                            disabled={applyingModel}
+                          >
+                            {modelOptions.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={applyingModel || !selectedModel}
+                            onClick={handleApplyModel}
+                          >
+                            <IconSparkles size={14} />
+                            {applyingModel ? 'Đang áp dụng…' : 'Áp dụng model'}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1226,6 +1509,33 @@ export function AdminConsole({ api, tab, notify }) {
           </div>
           {refreshBtn}
         </div>
+        <div className="li-card inline-org-bar">
+          <div className="row-actions" style={{ gap: 10 }}>
+            <IconBuilding size={18} />
+            <div>
+              <strong style={{ fontSize: 14 }}>Tạo tổ chức mới</strong>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Hiện có {(data?.organizations || []).length} tổ chức. Tổ chức mới sẽ xuất hiện ngay trong danh sách chọn của HR.
+              </div>
+            </div>
+          </div>
+          <form className="inline-org-form" onSubmit={handleCreateOrg}>
+            <input
+              aria-label="Tên tổ chức mới"
+              className="input"
+              value={newOrgName}
+              onChange={(e) => setNewOrgName(e.target.value)}
+              placeholder="Nhập tên tổ chức mới..."
+              maxLength={255}
+              required
+              disabled={creatingOrg}
+            />
+            <button type="submit" className="btn btn-primary btn-sm" disabled={creatingOrg || !newOrgName.trim()}>
+              <IconPlus size={14} />
+              {creatingOrg ? 'Đang tạo…' : 'Tạo tổ chức mới'}
+            </button>
+          </form>
+        </div>
         <div className="li-card table-wrap">
           <table className="data-table">
             <thead>
@@ -1256,7 +1566,7 @@ export function AdminConsole({ api, tab, notify }) {
                         className="select"
                         style={{ minHeight: 34, padding: '4px 8px' }}
                         aria-label={`Tổ chức của ${u.name}`}
-                        defaultValue={u.org_id || ''}
+                        value={u.org_id || ''}
                         onChange={(e) => {
                           if (e.target.value) {
                             act(`/admin/users/${u.id}/organization/${e.target.value}`, 'PUT', 'Đã cập nhật tổ chức.');

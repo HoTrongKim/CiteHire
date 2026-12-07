@@ -57,6 +57,19 @@ class IUserRepository(ABC):
         ...
 
     @abstractmethod
+    def get_user_by_google_sub(self, google_sub: str) -> Any | None:
+        ...
+
+    @abstractmethod
+    def link_google_account(
+        self,
+        user_id: int,
+        google_sub: str,
+        avatar_url: str | None = None,
+    ) -> Any | None:
+        ...
+
+    @abstractmethod
     def create_user(
         self,
         email: str,
@@ -66,6 +79,9 @@ class IUserRepository(ABC):
         *,
         phone: str | None = None,
         profile_summary: str | None = None,
+        auth_provider: str = "local",
+        google_sub: str | None = None,
+        avatar_url: str | None = None,
     ) -> Any:
         ...
 
@@ -182,6 +198,10 @@ class IJobRepository(ABC):
         ...
 
     @abstractmethod
+    def reopen_job(self, job_id: int) -> Any | None:
+        ...
+
+    @abstractmethod
     def get_latest_revision(self, job_id: int) -> Any | None:
         ...
 
@@ -228,6 +248,23 @@ class ICVRepository(ABC):
         ...
 
     @abstractmethod
+    def add_cv_version(
+        self,
+        cv_id: int,
+        owner_id: int,
+        filename: str,
+        stored_path: str,
+        sha256: str,
+        mime_type: str,
+        size_bytes: int,
+    ) -> tuple[Any, Any]:
+        ...
+
+    @abstractmethod
+    def list_cv_versions(self, cv_id: int) -> list[Any]:
+        ...
+
+    @abstractmethod
     def update_cv_extraction_status(self, cv_version_id: int, extraction_status: str) -> Any | None:
         ...
 
@@ -262,7 +299,13 @@ class IApplicationRepository(ABC):
         ...
 
     @abstractmethod
-    def get_application_for_job_and_candidate(self, job_id: int, candidate_id: int) -> Any | None:
+    def get_application_for_job_and_candidate(
+        self,
+        job_id: int,
+        candidate_id: int,
+        *,
+        active_only: bool = True,
+    ) -> Any | None:
         ...
 
     @abstractmethod
@@ -324,6 +367,67 @@ class IApplicationRepository(ABC):
 
     @abstractmethod
     def list_application_history(self, application_id: int) -> list[Any]:
+        ...
+
+
+class INotificationRepository(ABC):
+    """Port for HR-to-candidate notifications (recruitment.notifications)."""
+
+    @abstractmethod
+    def create_notification(
+        self,
+        recipient_id: int,
+        *,
+        sender_id: int | None = None,
+        org_id: int | None = None,
+        application_id: int | None = None,
+        job_id: int | None = None,
+        kind: str = "status_update",
+        title: str,
+        message: str = "",
+        status: str | None = None,
+    ) -> Any:
+        ...
+
+    @abstractmethod
+    def list_notifications_for_user(
+        self,
+        user_id: int,
+        *,
+        limit: int = 50,
+    ) -> list[tuple[Any, Any | None, Any | None, Any | None]]:
+        ...
+
+    @abstractmethod
+    def list_notifications_for_application(
+        self,
+        application_id: int,
+        *,
+        limit: int = 50,
+    ) -> list[tuple[Any, Any | None, Any | None, Any | None]]:
+        ...
+
+    @abstractmethod
+    def count_unread_notifications(self, user_id: int) -> int:
+        ...
+
+    @abstractmethod
+    def count_unread_notifications_by_application(self, user_id: int) -> dict[int, int]:
+        ...
+
+    @abstractmethod
+    def mark_notification_read(self, notification_id: int, user_id: int) -> Any | None:
+        ...
+
+    @abstractmethod
+    def mark_all_notifications_read(self, user_id: int) -> int:
+        ...
+
+    @abstractmethod
+    def get_latest_review_notes_by_application(
+        self,
+        application_ids: list[int],
+    ) -> dict[int, tuple[str, Any]]:
         ...
 
 
@@ -543,6 +647,7 @@ class IRepositoryUnitOfWork(
     IJobRepository,
     ICVRepository,
     IApplicationRepository,
+    INotificationRepository,
     IRAGProvenanceRepository,
     IOpsRepository,
     ABC,

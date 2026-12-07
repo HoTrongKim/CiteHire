@@ -5,10 +5,43 @@ INVARIANT (C-02): Pure Python stdlib only — zero third-party or infrastructure
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from domain.entities import EvidenceChunk, ExtractedPart
+
+
+@dataclass(frozen=True)
+class GoogleUserInfo:
+    """Verified identity profile returned by Google OAuth 2.0 / OIDC userinfo."""
+
+    sub: str
+    email: str
+    email_verified: bool
+    name: str
+    avatar_url: str | None = None
+
+
+class IGoogleOAuthClient(ABC):
+    """Port for Google OAuth 2.0 / OIDC authorization and userinfo exchange."""
+
+    @abstractmethod
+    def is_configured(self) -> bool:
+        ...
+
+    @property
+    @abstractmethod
+    def client_id(self) -> str | None:
+        ...
+
+    @abstractmethod
+    def build_authorize_url(self, state: str, redirect_uri: str | None = None) -> str:
+        ...
+
+    @abstractmethod
+    def exchange_code_for_userinfo(self, code: str, redirect_uri: str | None = None) -> GoogleUserInfo:
+        ...
 
 
 class ILLMProvider(ABC):

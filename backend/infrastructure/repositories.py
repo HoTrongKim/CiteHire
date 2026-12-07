@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from database import (
@@ -23,6 +23,7 @@ from database import (
     Job,
     JobScope,
     Membership,
+    Notification,
     Organization,
     OutboxEvent,
     ProcessingJob,
@@ -96,6 +97,31 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
     def get_user_by_email(self, email: str) -> User | None:
         return self.db.scalar(select(User).where(User.email == email.strip().lower()))
 
+    def get_user_by_google_sub(self, google_sub: str) -> User | None:
+        clean_sub = (google_sub or "").strip()
+        if not clean_sub:
+            return None
+        return self.db.scalar(select(User).where(User.google_sub == clean_sub))
+
+    def link_google_account(
+        self,
+        user_id: int,
+        google_sub: str,
+        avatar_url: str | None = None,
+    ) -> User | None:
+        user = self.db.get(User, user_id)
+        if user is None:
+            return None
+        clean_sub = (google_sub or "").strip()
+        if not clean_sub:
+            raise ValueError("google_sub must not be empty")
+        user.google_sub = clean_sub
+        if avatar_url is not None and avatar_url.strip():
+            user.avatar_url = avatar_url.strip()
+        user.updated_at = _utcnow()
+        self.db.flush()
+        return user
+
     def create_user(
         self,
         email: str,
@@ -105,7 +131,12 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
         *,
         phone: str | None = None,
         profile_summary: str | None = None,
+        auth_provider: str = "local",
+        google_sub: str | None = None,
+        avatar_url: str | None = None,
     ) -> User:
+        clean_sub = google_sub.strip() if isinstance(google_sub, str) and google_sub.strip() else None
+        clean_avatar = avatar_url.strip() if isinstance(avatar_url, str) and avatar_url.strip() else None
         user = User(
             email=email.strip().lower(),
             name=name.strip(),
@@ -113,6 +144,9 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             role=role,
             active=True,
             status="active",
+            auth_provider=(auth_provider or "local").strip() or "local",
+            google_sub=clean_sub,
+            avatar_url=clean_avatar,
             phone=phone,
             profile_summary=profile_summary,
         )
@@ -352,6 +386,16 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
         self.db.flush()
         return job
 
+    def reopen_job(self, job_id: int) -> Job | None:
+        job = self.db.get(Job, job_id)
+        if job is None:
+            return None
+        job.status = "open"
+        job.active = True
+        job.updated_at = _utcnow()
+        self.db.flush()
+        return job
+
     def get_latest_revision(self, job_id: int) -> Revision | None:
         return self.db.scalar(
             select(Revision)
@@ -464,6 +508,39 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
         self.db.flush()
         return cv, cv_version
 
+    def add_cv_version(
+        self,
+        cv_id: int,
+        owner_id: int,
+        filename: str,
+        stored_path: str,
+        sha256: str,
+        mime_type: str,
+        size_bytes: int,
+    ) -> tuple[CV, CVVersion]:
+        """Append a new CVVersion (max + 1) and update CV head metadata without mutating existing applications."""
+        cv = self.db.get(CV, cv_id)
+        if cv is None or not cv.active or cv.owner_id != owner_id:
+            raise ValueError("Parent CV not found for candidate")
+        return self.create_cv_with_version(
+            owner_id,
+            filename,
+            stored_path,
+            sha256,
+            mime_type,
+            size_bytes,
+            cv_id=cv_id,
+        )
+
+    def list_cv_versions(self, cv_id: int) -> list[CVVersion]:
+        return list(
+            self.db.scalars(
+                select(CVVersion)
+                .where(CVVersion.cv_id == cv_id)
+                .order_by(CVVersion.version_no.desc(), CVVersion.id.desc())
+            )
+        )
+
     def update_cv_extraction_status(self, cv_version_id: int, extraction_status: str) -> CVVersion | None:
         ver = self.db.get(CVVersion, cv_version_id)
         if ver is None:
@@ -484,11 +561,21 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             ver.extraction_status = "deleted"
         apps = list(self.db.scalars(select(Application).where(Application.cv_id == cv.id)))
         for app in apps:
+            was_active = app.revoked_at is None and app.status != "withdrawn"
             app.access_epoch = (app.access_epoch or 1) + 1
             app.revoked_at = now
             app.updated_at = now
             if app.status != "withdrawn":
                 app.status = "withdrawn"
+            if was_active:
+                self.db.add(
+                    ReviewEvent(
+                        application_id=app.id,
+                        actor_id=cv.owner_id,
+                        status="withdrawn",
+                        note="Ứng viên xóa CV & thu hồi quyền truy cập",
+                    )
+                )
         self.db.flush()
         return cv, apps
 
@@ -530,13 +617,23 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             stmt = stmt.with_for_update()
         return self.db.scalar(stmt)
 
-    def get_application_for_job_and_candidate(self, job_id: int, candidate_id: int) -> Application | None:
-        return self.db.scalar(
-            select(Application).where(
-                Application.job_id == job_id,
-                Application.candidate_id == candidate_id,
-            )
+    def get_application_for_job_and_candidate(
+        self,
+        job_id: int,
+        candidate_id: int,
+        *,
+        active_only: bool = True,
+    ) -> Application | None:
+        stmt = select(Application).where(
+            Application.job_id == job_id,
+            Application.candidate_id == candidate_id,
         )
+        if active_only:
+            stmt = stmt.where(
+                Application.revoked_at.is_(None),
+                Application.status != "withdrawn",
+            )
+        return self.db.scalar(stmt.order_by(Application.id.desc()).limit(1))
 
     def get_authorized_application(
         self,
@@ -552,6 +649,7 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             .where(
                 Application.id == application_id,
                 Application.revoked_at.is_(None),
+                Application.status != "withdrawn",
                 CV.active == True,
                 allowed_jobs(self.db, user),
                 Job.active == True,
@@ -582,7 +680,12 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
             select(Application, Job, CV)
             .join(Job, Application.job_id == Job.id)
             .join(CV, Application.cv_id == CV.id)
-            .where(allowed_jobs(self.db, user), Application.revoked_at.is_(None))
+            .where(
+                allowed_jobs(self.db, user),
+                Application.revoked_at.is_(None),
+                Application.status != "withdrawn",
+                CV.active == True,
+            )
             .order_by(Application.id.desc())
         )
         return [(a, j, c) for a, j, c in self.db.execute(stmt)]
@@ -693,6 +796,143 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
                 .order_by(ReviewEvent.id.asc())
             )
         )
+
+    # -------------------------------------------------------------------------
+    # INotificationRepository (recruitment.notifications)
+    # -------------------------------------------------------------------------
+
+    def create_notification(
+        self,
+        recipient_id: int,
+        *,
+        sender_id: int | None = None,
+        org_id: int | None = None,
+        application_id: int | None = None,
+        job_id: int | None = None,
+        kind: str = "status_update",
+        title: str,
+        message: str = "",
+        status: str | None = None,
+    ) -> Notification:
+        notif = Notification(
+            recipient_id=recipient_id,
+            sender_id=sender_id,
+            org_id=org_id,
+            application_id=application_id,
+            job_id=job_id,
+            kind=kind,
+            title=title[:255],
+            message=message,
+            status=status,
+            is_read=False,
+        )
+        self.db.add(notif)
+        self.db.flush()
+        return notif
+
+    def _notification_query(self):
+        return (
+            select(Notification, Job, Organization, User)
+            .outerjoin(Job, Notification.job_id == Job.id)
+            .outerjoin(Organization, Notification.org_id == Organization.id)
+            .outerjoin(User, Notification.sender_id == User.id)
+        )
+
+    def list_notifications_for_user(
+        self,
+        user_id: int,
+        *,
+        limit: int = 50,
+    ) -> list[tuple[Notification, Job | None, Organization | None, User | None]]:
+        stmt = (
+            self._notification_query()
+            .where(Notification.recipient_id == user_id)
+            .order_by(Notification.id.desc())
+            .limit(limit)
+        )
+        return [(n, j, o, s) for n, j, o, s in self.db.execute(stmt)]
+
+    def list_notifications_for_application(
+        self,
+        application_id: int,
+        *,
+        limit: int = 50,
+    ) -> list[tuple[Notification, Job | None, Organization | None, User | None]]:
+        stmt = (
+            self._notification_query()
+            .where(Notification.application_id == application_id)
+            .order_by(Notification.id.desc())
+            .limit(limit)
+        )
+        return [(n, j, o, s) for n, j, o, s in self.db.execute(stmt)]
+
+    def count_unread_notifications(self, user_id: int) -> int:
+        return int(
+            self.db.scalar(
+                select(func.count(Notification.id)).where(
+                    Notification.recipient_id == user_id,
+                    Notification.is_read == False,
+                )
+            )
+            or 0
+        )
+
+    def count_unread_notifications_by_application(self, user_id: int) -> dict[int, int]:
+        rows = self.db.execute(
+            select(Notification.application_id, func.count(Notification.id))
+            .where(
+                Notification.recipient_id == user_id,
+                Notification.is_read == False,
+                Notification.application_id.is_not(None),
+            )
+            .group_by(Notification.application_id)
+        ).all()
+        return {int(app_id): int(cnt) for app_id, cnt in rows if app_id is not None}
+
+    def mark_notification_read(self, notification_id: int, user_id: int) -> Notification | None:
+        notif = self.db.scalar(
+            select(Notification).where(
+                Notification.id == notification_id,
+                Notification.recipient_id == user_id,
+            )
+        )
+        if notif is None:
+            return None
+        if not notif.is_read:
+            notif.is_read = True
+            notif.read_at = _utcnow()
+            self.db.flush()
+        return notif
+
+    def mark_all_notifications_read(self, user_id: int) -> int:
+        res = self.db.execute(
+            update(Notification)
+            .where(Notification.recipient_id == user_id, Notification.is_read == False)
+            .values(is_read=True, read_at=_utcnow())
+        )
+        self.db.flush()
+        return int(res.rowcount or 0)
+
+    def get_latest_review_notes_by_application(
+        self,
+        application_ids: list[int],
+    ) -> dict[int, tuple[str, datetime]]:
+        if not application_ids:
+            return {}
+        notes: dict[int, tuple[str, datetime]] = {}
+        events = self.db.scalars(
+            select(ReviewEvent)
+            .where(
+                ReviewEvent.application_id.in_(application_ids),
+                ReviewEvent.status != "submitted",
+            )
+            .order_by(ReviewEvent.id.desc())
+        )
+        for ev in events:
+            clean = (ev.note or "").strip()
+            if clean and ev.application_id not in notes:
+                notes[ev.application_id] = (clean, ev.created_at)
+        return notes
 
     # -------------------------------------------------------------------------
     # IRAGProvenanceRepository (evidence_chunks, analysis_reports, criterion_results, citations)

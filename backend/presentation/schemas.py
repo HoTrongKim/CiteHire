@@ -48,6 +48,12 @@ class StatusInput(BaseModel):
     note: str = Field(default="", max_length=1000)
 
 
+class NotifyCandidateInput(BaseModel):
+    title: str = Field(..., min_length=1, max_length=255)
+    message: str = Field(..., min_length=1, max_length=2000)
+    kind: str = Field(default="hr_message", max_length=40)
+
+
 class QuestionInput(BaseModel):
     question: str = Field(default="Đối chiếu các tiêu chí công việc với CV.", max_length=1000)
 
@@ -56,6 +62,19 @@ class ProfileInput(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     phone: str | None = Field(default=None, max_length=40)
     profile_summary: str | None = Field(default=None, max_length=2000)
+
+
+class GoogleCallbackInput(BaseModel):
+    code: str = Field(..., min_length=1, max_length=2048)
+    state: str = Field(..., min_length=1, max_length=2048)
+
+
+class OrganizationCreateInput(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+
+
+class AIModelUpdateInput(BaseModel):
+    model: str = Field(..., min_length=1, max_length=255)
 
 
 # -----------------------------------------------------------------------------

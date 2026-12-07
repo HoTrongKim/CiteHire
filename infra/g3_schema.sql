@@ -27,6 +27,9 @@ CREATE TABLE identity.users (
     password_hash   text        NOT NULL,
     account_type    text        NOT NULL CHECK (account_type IN ('candidate', 'recruiter', 'admin')),
     full_name       text        NOT NULL,
+    auth_provider   text        NOT NULL DEFAULT 'local' CHECK (auth_provider IN ('local', 'google')),
+    google_sub      text,
+    avatar_url      text,
     phone           text,
     profile_summary text,
     status          text        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
@@ -161,6 +164,25 @@ CREATE TABLE recruitment.application_history (
         'submitted', 'in_review', 'shortlisted', 'rejected', 'hired', 'withdrawn'
     )),
     note           text,
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+
+-- 3.10b. recruitment.notifications
+CREATE TABLE recruitment.notifications (
+    id             uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    recipient_id   uuid        NOT NULL REFERENCES identity.users(id),
+    sender_id      uuid        REFERENCES identity.users(id),
+    org_id         uuid        REFERENCES identity.organizations(id),
+    application_id uuid        REFERENCES recruitment.applications(id),
+    job_id         uuid        REFERENCES recruitment.jobs(id),
+    kind           text        NOT NULL DEFAULT 'status_update' CHECK (kind IN (
+        'status_update', 'hr_message', 'interview_invite'
+    )),
+    title          text        NOT NULL,
+    message        text        NOT NULL DEFAULT '',
+    status         text,
+    is_read        boolean     NOT NULL DEFAULT false,
+    read_at        timestamptz,
     created_at     timestamptz NOT NULL DEFAULT now()
 );
 
@@ -300,6 +322,10 @@ CREATE TABLE ops.audit_events (
 -- =============================================================================
 
 -- Tenant membership and job listing
+CREATE UNIQUE INDEX uq_identity_users_google_sub
+    ON identity.users (google_sub)
+    WHERE google_sub IS NOT NULL;
+
 CREATE INDEX idx_memberships_user_status
     ON identity.memberships (user_id, status);
 
@@ -307,6 +333,10 @@ CREATE INDEX idx_jobs_org_status
     ON recruitment.jobs (org_id, status);
 
 -- Authorized lists and purge reference checks
+CREATE UNIQUE INDEX uq_applications_active_job_candidate
+    ON recruitment.applications (job_id, candidate_id)
+    WHERE revoked_at IS NULL AND status <> 'withdrawn';
+
 CREATE INDEX idx_applications_org_status
     ON recruitment.applications (org_id, status);
 
@@ -318,6 +348,12 @@ CREATE INDEX idx_applications_cv_version
 
 CREATE INDEX idx_application_history_app_created
     ON recruitment.application_history (application_id, created_at);
+
+CREATE INDEX idx_notifications_recipient_read_created
+    ON recruitment.notifications (recipient_id, is_read, created_at DESC);
+
+CREATE INDEX idx_notifications_application
+    ON recruitment.notifications (application_id);
 
 -- Report history and evidence lookup
 CREATE INDEX idx_analysis_reports_app_created
