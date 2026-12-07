@@ -198,6 +198,10 @@ class IJobRepository(ABC):
         ...
 
     @abstractmethod
+    def reopen_job(self, job_id: int) -> Any | None:
+        ...
+
+    @abstractmethod
     def get_latest_revision(self, job_id: int) -> Any | None:
         ...
 

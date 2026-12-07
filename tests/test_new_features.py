@@ -757,6 +757,43 @@ class NewFeaturesTest(unittest.TestCase):
             404,
         )
 
+    def test_close_and_reopen_job_with_acl(self) -> None:
+        uid = uuid4().hex[:8]
+        hr_a_hdrs = _register_and_auth(self.client, f"hr-reopen-a-{uid}@example.com", "HR Reopen A", "recruiter")
+        hr_b_hdrs = _register_and_auth(self.client, f"hr-reopen-b-{uid}@example.com", "HR Reopen B", "recruiter")
+        cand_hdrs = _register_and_auth(self.client, f"cand-reopen-{uid}@example.com", "Cand Reopen", "candidate")
+
+        job_id = self.client.post(
+            "/jobs",
+            headers=hr_a_hdrs,
+            json={"title": f"Reopen Role {uid}", "description": "Python\nFastAPI"},
+        ).json()["id"]
+
+        # Close job -> disappears from public open jobs
+        self.assertEqual(self.client.delete(f"/jobs/{job_id}", headers=hr_a_hdrs).status_code, 200)
+        self.assertFalse(any(j["id"] == job_id for j in self.client.get("/jobs").json()))
+
+        # Cross-org HR and candidate cannot reopen
+        self.assertEqual(self.client.post(f"/jobs/{job_id}/reopen", headers=hr_b_hdrs).status_code, 404)
+        self.assertEqual(self.client.post(f"/jobs/{job_id}/reopen", headers=cand_hdrs).status_code, 403)
+
+        # Owner HR reopens via POST /jobs/{id}/reopen -> visible again without creating duplicate version
+        reopen_resp = self.client.post(f"/jobs/{job_id}/reopen", headers=hr_a_hdrs)
+        self.assertEqual(reopen_resp.status_code, 200, reopen_resp.text)
+        self.assertEqual(reopen_resp.json()["status"], "open")
+        self.assertTrue(any(j["id"] == job_id for j in self.client.get("/jobs").json()))
+
+        # Close again, then reopen & update via PUT /jobs/{id}
+        self.assertEqual(self.client.delete(f"/jobs/{job_id}", headers=hr_a_hdrs).status_code, 200)
+        put_resp = self.client.put(
+            f"/jobs/{job_id}",
+            headers=hr_a_hdrs,
+            json={"title": f"Reopen Role {uid} v2", "description": "Python\nFastAPI\nDocker", "status": "open"},
+        )
+        self.assertEqual(put_resp.status_code, 200, put_resp.text)
+        self.assertEqual(put_resp.json()["status"], "open")
+        self.assertEqual(put_resp.json()["version_no"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

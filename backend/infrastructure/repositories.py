@@ -386,6 +386,16 @@ class SQLAlchemyRepositoryAdapter(IRepositoryUnitOfWork):
         self.db.flush()
         return job
 
+    def reopen_job(self, job_id: int) -> Job | None:
+        job = self.db.get(Job, job_id)
+        if job is None:
+            return None
+        job.status = "open"
+        job.active = True
+        job.updated_at = _utcnow()
+        self.db.flush()
+        return job
+
     def get_latest_revision(self, job_id: int) -> Revision | None:
         return self.db.scalar(
             select(Revision)

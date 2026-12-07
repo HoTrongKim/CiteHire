@@ -866,7 +866,6 @@ export function ManageJob({ job, api, refresh, notify }) {
   const isClosed = (job.status || '').toLowerCase() === 'closed' || job.active === false;
 
   function openEditor() {
-    if (isClosed) return;
     if (!editing) {
       setEditTitle(job.title || '');
       setEditDesc(job.description || '');
@@ -908,10 +907,8 @@ export function ManageJob({ job, api, refresh, notify }) {
           type="button"
           className="btn btn-outline btn-sm"
           onClick={openEditor}
-          disabled={isClosed}
-          title={isClosed ? 'Tin tuyển dụng đã đóng không thể chỉnh sửa' : undefined}
         >
-          {editing && !isClosed ? 'Đóng chỉnh sửa' : 'Chỉnh sửa JD'}
+          {editing ? 'Đóng chỉnh sửa' : 'Chỉnh sửa JD'}
         </button>
         <button
           type="button"
@@ -927,28 +924,43 @@ export function ManageJob({ job, api, refresh, notify }) {
         >
           <IconLayers size={14} /> {showVersions ? 'Ẩn lịch sử' : 'Phiên bản cũ'}
         </button>
-        <button
-          type="button"
-          className="btn btn-danger btn-sm"
-          disabled={isClosed}
-          title={isClosed ? 'Tin tuyển dụng đã được đóng' : undefined}
-          onClick={async () => {
-            if (isClosed) return;
-            try {
-              await api(`/jobs/${job.id}`, { method: 'DELETE' });
-              setEditing(false);
-              await refresh();
-              notify('Đã đóng tin tuyển dụng.');
-            } catch (e) {
-              notify(e.message);
-            }
-          }}
-        >
-          {isClosed ? 'Đã đóng' : 'Đóng tin'}
-        </button>
+        {isClosed ? (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={async () => {
+              try {
+                await api(`/jobs/${job.id}/reopen`, { method: 'POST' });
+                await refresh();
+                notify('Đã mở lại tin tuyển dụng.');
+              } catch (e) {
+                notify(e.message);
+              }
+            }}
+          >
+            <IconRefresh size={14} /> Mở lại tin
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            onClick={async () => {
+              try {
+                await api(`/jobs/${job.id}`, { method: 'DELETE' });
+                setEditing(false);
+                await refresh();
+                notify('Đã đóng tin tuyển dụng.');
+              } catch (e) {
+                notify(e.message);
+              }
+            }}
+          >
+            Đóng tin
+          </button>
+        )}
       </div>
 
-      {editing && !isClosed && (
+      {editing && (
         <form
           className="form-stack"
           style={{ marginTop: 12 }}

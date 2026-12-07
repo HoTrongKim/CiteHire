@@ -485,6 +485,17 @@ def delete_job(
     return job_svc.close_job(user, job_id, request_id=request.state.request_id)
 
 
+@app.post("/jobs/{job_id}/reopen")
+def reopen_job(
+    job_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_session),
+):
+    _, job_svc, _, _, _ = _build_services(db)
+    return job_svc.reopen_job(user, job_id, request_id=request.state.request_id)
+
+
 @app.get("/jobs/{jid}/versions")
 def versions(
     jid: int,

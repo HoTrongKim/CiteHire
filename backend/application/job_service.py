@@ -179,7 +179,7 @@ class JobService:
     ) -> dict[str, Any]:
         self._auth.require_role(user, "recruiter", request_id=request_id)
         job = self._repo.get_job(job_id)
-        if not job or not job.active or not self._repo.user_can_access_job(user, job.id):
+        if not job or not self._repo.user_can_access_job(user, job.id):
             audit_safe(
                 self._repo,
                 user.id,
@@ -274,6 +274,40 @@ class JobService:
         )
         self._repo.commit()
         return {"message": "Closed"}
+
+    def reopen_job(
+        self,
+        user: Any,
+        job_id: int,
+        *,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        self._auth.require_role(user, "recruiter", request_id=request_id)
+        job = self._repo.get_job(job_id)
+        if not job or not self._repo.user_can_access_job(user, job.id):
+            audit_safe(
+                self._repo,
+                user.id,
+                f"denied reopen job {job_id}",
+                outcome="denied",
+                resource_ref=f"job:{job_id}",
+                request_id=request_id,
+                fail_closed=True,
+            )
+            commit_safe(self._repo, fail_closed_audit=True)
+            raise NotFoundError("Job not found")
+
+        self._repo.reopen_job(job.id)
+        audit_safe(
+            self._repo,
+            user.id,
+            "reopen job",
+            org_id=job.org_id,
+            resource_ref=f"job:{job.id}",
+            request_id=request_id,
+        )
+        self._repo.commit()
+        return {"message": "Reopened", "status": "open"}
 
     def list_versions(
         self,
